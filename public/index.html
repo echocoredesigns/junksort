@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+  <title>JunkSort</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/style.css?v=2">
+</head>
+<body>
+  <main id="view"></main>
+  <nav id="tabs" hidden>
+    <a href="#/scan" data-tab="scan"><span class="ti">📷</span>Scan</a>
+    <a href="#/items" data-tab="items"><span class="ti">📦</span>My Items</a>
+    <a href="#/settings" data-tab="settings"><span class="ti">⚙️</span>Settings</a>
+  </nav>
+  <div id="sheet" hidden></div>
+  <div id="toast" hidden></div>
+  <input id="camInput" type="file" accept="image/*" capture="environment" hidden>
+  <input id="galInput" type="file" accept="image/*" multiple hidden>
+  <input id="zipInput" type="file" accept=".zip,application/zip" hidden>
+  <script src="/zip.js?v=2"></script>
+  <script src="/app.js?v=2"></script>
+</body>
+</html>
