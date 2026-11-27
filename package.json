@@ -1,0 +1,24 @@
+{
+  "name": "junksort",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "JunkSort - snap it, price it, sort it. Personal declutter and resale helper.",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.40.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "OPENAI_API_KEY": {
+        "description": "Your OpenAI API secret key (starts with sk-). Create it at platform.openai.com/api-keys. It is stored encrypted by Cloudflare and never sent to your phone."
+      },
+      "APP_PASSCODE": {
+        "description": "A private passcode you will type once on your phone to unlock JunkSort. Use at least 8 characters. Anyone without it cannot use your AI budget."
+      }
+    }
+  }
+}

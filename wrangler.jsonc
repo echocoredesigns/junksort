@@ -1,0 +1,35 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "junksort",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-09-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "junksort-db"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "PHOTOS",
+      "bucket_name": "junksort-photos"
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+  "vars": {
+    "MODEL_BEST": "gpt-6.1-terra",
+    "MODEL_ECONOMY": "gpt-6-luna",
+    "MODEL_RESEARCH": "gpt-6-luna",
+    "MODEL_WRITER": "gpt-6-luna",
+    "STORAGE_LIMIT_GB": "8"
+  },
+  "observability": { "enabled": true }
+}
