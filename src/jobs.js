@@ -1,0 +1,395 @@
+// Persistent research queue stored in D1.
+//
+// Job states
+//   queued     waiting to be sent
+//   blocked    waiting because the monthly budget would be exceeded
+//   submitted  sent to OpenAI (background response), budget reserved
+//   finishing  result being saved (budget still reserved)
+//   done       finished; actual cost recorded
+//   failed     finished with an error; cost recorded (0 only if OpenAI clearly refused it)
+//   uncertain  we can't tell whether OpenAI ran/billed it; the full reservation is
+//              recorded as spent so the budget can never be under-counted
+//   canceled   never sent
+//
+// Budget rule: a job can only move to "submitted" in a single SQL statement that
+// also checks  spent + outstanding reservations + this reservation <= limit.
+// D1 runs each statement atomically, so two runners can't both use the same money.
+import { getSettings, monthKey, parseJSON, uid, getMeta, setMeta } from './db.js';
+import {
+  maxCost, buildIdentifyRequest, buildResearchRequest, buildListingRequest,
+  openai, outputJSON, costFromResponse, cleanValuation
+} from './ai.js';
+import { signedPhotoUrl } from './auth.js';
+
+const MAX_RUNNING = 4;
+const MAX_ATTEMPTS = 3;
+const MAX_UNCERTAIN_RETRIES = 1;
+const OPENAI_CALLS_PER_RUN = 40; // Cloudflare allows 50 outgoing requests per invocation
+
+// Money counted against a month: final costs plus live reservations.
+const MONTH_SPEND_SQL = `SELECT COALESCE(SUM(CASE
+    WHEN state IN ('submitted','finishing') THEN MAX(reserved, cost)
+    WHEN state IN ('done','failed','uncertain') THEN cost
+    ELSE 0 END), 0) FROM jobs WHERE month=?`;
+
+export async function refreshBudget(env, s) {
+  s = s || await getSettings(env);
+  const month = monthKey();
+  const r = await env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN state IN ('done','failed','uncertain') THEN cost ELSE 0 END),0) AS spent,
+       COALESCE(SUM(CASE WHEN state IN ('submitted','finishing') THEN MAX(reserved,cost) ELSE 0 END),0) AS reserved,
+       COUNT(DISTINCT CASE WHEN kind='identify' AND state IN ('done','failed','uncertain') THEN item_id END) AS items,
+       COALESCE(SUM(CASE WHEN state IN ('done','failed','uncertain') THEN cost ELSE 0 END),0) AS item_cost
+     FROM jobs WHERE month=?`).bind(month).first();
+  const b = {
+    month, limit: s.budget, spent: r.spent || 0, reserved: r.reserved || 0,
+    remaining: Math.max(0, s.budget - (r.spent || 0) - (r.reserved || 0)),
+    perItem: r.items ? r.item_cost / r.items : null,
+    at: Date.now()
+  };
+  b.warn = b.spent + b.reserved >= s.budget * 0.8;
+  await setMeta(env, 'budget', JSON.stringify(b));
+  return b;
+}
+
+// Cheap read for frequent polling (one row); recomputed when stale.
+export async function budgetStatus(env, s) {
+  const b = parseJSON(await getMeta(env, 'budget'));
+  s = s || await getSettings(env);
+  if (!b || b.month !== monthKey() || b.limit !== s.budget || Date.now() - b.at > 10 * 60000) return refreshBudget(env, s);
+  return b;
+}
+
+export async function enqueue(env, item, kind, { manual = false, delayMs = 0 } = {}) {
+  // Avoid duplicates: if the same kind of job is already waiting, refresh it instead.
+  const existing = await env.DB.prepare(
+    `SELECT id FROM jobs WHERE item_id=? AND kind=? AND state IN ('queued','blocked')`
+  ).bind(item.id, kind).first();
+  const now = Date.now();
+  if (existing) {
+    await env.DB.prepare(`UPDATE jobs SET edit_rev=?, id_rev=?, manual=MAX(manual,?), updated_at=?, next_check_at=? WHERE id=?`)
+      .bind(item.edit_rev, item.id_rev, manual ? 1 : 0, now, now + delayMs, existing.id).run();
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO jobs (id,item_id,kind,state,edit_rev,id_rev,month,manual,created_at,updated_at,next_check_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(uid(), item.id, kind, 'queued', item.edit_rev, item.id_rev, monthKey(), manual ? 1 : 0, now, now, now + delayMs).run();
+  }
+  if (kind !== 'listing') await setResearchState(env, item.id);
+}
+
+async function getItem(env, id) {
+  return env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(id).first();
+}
+
+async function photoUrls(env, itemId, origin) {
+  const { results } = await env.DB.prepare(`SELECT id FROM photos WHERE item_id=? ORDER BY pos, created_at`).bind(itemId).all();
+  const out = [];
+  for (const p of results) out.push(await signedPhotoUrl(env, origin, p.id));
+  return out;
+}
+
+export async function setResearchState(env, itemId) {
+  const j = await env.DB.prepare(
+    `SELECT
+      SUM(CASE WHEN state IN ('submitted','finishing') THEN 1 ELSE 0 END) AS running,
+      SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,
+      SUM(CASE WHEN state='blocked' THEN 1 ELSE 0 END) AS blocked
+     FROM jobs WHERE item_id=? AND kind!='listing'`).bind(itemId).first();
+  const item = await getItem(env, itemId);
+  if (!item) return;
+  let st = 'done';
+  if (j.running) st = 'running';
+  else if (j.queued) st = 'queued';
+  else if (j.blocked) st = 'budget';
+  else if (item.research_error) st = 'failed';
+  else if (!item.ai_id) st = 'none';
+  if (st !== item.research_state) {
+    await env.DB.prepare(`UPDATE items SET research_state=?, updated_at=? WHERE id=?`).bind(st, Date.now(), itemId).run();
+  }
+}
+
+// Short, display-ready summary stored on the item so the phone's frequent
+// refreshes never have to parse every item's full research.
+export async function updateSummary(env, itemId) {
+  const it = await getItem(env, itemId);
+  if (!it) return;
+  const id = parseJSON(it.ai_id), val = parseJSON(it.ai_val);
+  const ph = await env.DB.prepare(`SELECT id, COUNT(*) OVER () AS n FROM photos WHERE item_id=? ORDER BY pos, created_at LIMIT 1`).bind(itemId).first();
+  const sum = {
+    title: (val && val.identified_as) || (id && id.title) || null,
+    verdict: (val && val.verdict) || (id && id.verdict) || null,
+    preliminary: !val,
+    low: val ? val.range_low : id ? id.prelim_low : null,
+    high: val ? val.range_high : id ? id.prelim_high : null,
+    price: (val && val.list_price) || (id && id.prelim_high) || null,
+    net: val ? val.est_net : null,
+    platform: (val && val.recommended_platform) || (id && id.suggested_platform) || null,
+    collectible: id ? id.collectible_potential : null,
+    idconf: id ? id.id_confidence : null,
+    identified: !!id,
+    photo: ph ? ph.id : null,
+    photos: ph ? ph.n : 0
+  };
+  await env.DB.prepare(`UPDATE items SET summary=?, updated_at=? WHERE id=?`).bind(JSON.stringify(sum), Date.now(), itemId).run();
+}
+
+function researchWorthIt(id, s) {
+  const worth = (id.prelim_high || 0) >= s.minNet * 0.75; // $15 when the minimum is $20
+  const rare = id.collectible_potential !== 'none';
+  const unsure = id.id_confidence === 'low' || id.value_confidence === 'low';
+  return worth || rare || unsure;
+}
+
+// ---------- applying finished results (never let an older job overwrite a newer result) ----------
+async function applyIdentify(env, job, item, data, s) {
+  if (item.ai_id_rev != null && job.id_rev < item.ai_id_rev) return 'superseded';
+  const needsInfo = (data.needs_photos && data.needs_photos.length > 0 && data.id_confidence !== 'high') ? 1 : 0;
+  await env.DB.prepare(`UPDATE items SET ai_id=?, ai_id_at=?, ai_id_rev=?, needs_info=?, research_error=NULL, updated_at=? WHERE id=?`)
+    .bind(JSON.stringify(data), Date.now(), job.id_rev, needsInfo, Date.now(), item.id).run();
+  if (job.id_rev < item.id_rev) return 'stale'; // newer photos arrived; a newer identify job is queued
+  // Identification is new: any older valuation is now outdated (its rev is lower), so refresh it
+  // when research is worthwhile or a valuation already existed.
+  const fresh = await getItem(env, item.id);
+  if ((s.autoResearch && researchWorthIt(data, s)) || fresh.ai_val) await enqueue(env, fresh, 'research');
+  return 'ok';
+}
+
+async function applyResearch(env, job, item, data, resp) {
+  if (item.ai_val_rev != null && job.edit_rev < item.ai_val_rev) return 'superseded';
+  const val = cleanValuation(data, resp);
+  await env.DB.prepare(`UPDATE items SET ai_val=?, ai_val_at=?, ai_val_rev=?, research_error=NULL, updated_at=? WHERE id=?`)
+    .bind(JSON.stringify(val), Date.now(), job.edit_rev, Date.now(), item.id).run();
+  return job.edit_rev < item.edit_rev ? 'stale' : 'ok';
+}
+
+function listingWarnings(item) {
+  const id = parseJSON(item.ai_id), val = parseJSON(item.ai_val);
+  const w = [];
+  if (!id) w.push('The item has not been identified yet.');
+  else {
+    if (id.id_confidence === 'low') w.push('Identification is uncertain: double-check the brand and model.');
+    if (item.needs_info) w.push('The AI asked for more photos that have not been taken yet.');
+  }
+  if (!val) w.push('Price is a preliminary AI estimate (no online research).');
+  else if (item.ai_val_rev != null && item.ai_val_rev < item.edit_rev) w.push('Price research is older than your latest changes.');
+  return w;
+}
+
+async function applyListing(env, job, item, data) {
+  if (item.listing_rev != null && job.edit_rev < item.listing_rev) return 'superseded';
+  data.warnings = listingWarnings(item);
+  await env.DB.prepare(`UPDATE items SET listing=?, listing_at=?, listing_rev=?, updated_at=? WHERE id=?`)
+    .bind(JSON.stringify(data), Date.now(), job.edit_rev, Date.now(), item.id).run();
+  return 'ok';
+}
+
+// ---------- the worker loop ----------
+async function markItemError(env, itemId, kind, msg) {
+  if (kind === 'listing') return;
+  await env.DB.prepare(`UPDATE items SET research_error=?, updated_at=? WHERE id=?`).bind(msg, Date.now(), itemId).run();
+}
+
+// Record a request we may have been billed for, at its full reservation, and try once more.
+async function markUncertain(env, job, reason) {
+  const r = await env.DB.prepare(
+    `UPDATE jobs SET state='uncertain', cost=MAX(cost, reserved), reserved=0, error=?, updated_at=? WHERE id=? AND state IN ('submitted','finishing')`
+  ).bind(reason.slice(0, 300), Date.now(), job.id).run();
+  if (!r.meta || r.meta.changes !== 1) return;
+  const prior = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE item_id=? AND kind=? AND state='uncertain'`).bind(job.item_id, job.kind).first();
+  const item = await getItem(env, job.item_id);
+  if (item && prior.n <= MAX_UNCERTAIN_RETRIES) await enqueue(env, item, job.kind, { delayMs: 60000 });
+  else if (item) await markItemError(env, item.id, job.kind, 'Connection problems with OpenAI. Tap Retry.');
+  if (item && job.kind !== 'listing') await setResearchState(env, item.id);
+}
+
+async function submitQueued(env, origin, s, budget) {
+  const running = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE state IN ('submitted','finishing')`).first();
+  let slots = MAX_RUNNING - (running.n || 0);
+  if (slots <= 0) return;
+  const now = Date.now();
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM jobs WHERE state IN ('queued','blocked') AND next_check_at<=?
+     ORDER BY CASE kind WHEN 'identify' THEN 0 WHEN 'research' THEN 1 ELSE 2 END, created_at LIMIT 20`
+  ).bind(now).all();
+  for (const job of results) {
+    if (slots <= 0 || budget.calls >= OPENAI_CALLS_PER_RUN) break;
+    const item = await getItem(env, job.item_id);
+    if (!item) { await env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE id=?`).bind(now, job.id).run(); continue; }
+    if (job.kind === 'listing') {
+      // Write listings from finished research, not half-finished research.
+      const busy = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE item_id=? AND kind!='listing' AND state IN ('queued','submitted','finishing')`).bind(item.id).first();
+      if (busy.n) continue;
+    }
+    let req;
+    try {
+      if (job.kind === 'identify') req = buildIdentifyRequest(env, item, await photoUrls(env, item.id, origin), s);
+      else if (job.kind === 'research') req = buildResearchRequest(env, item, s);
+      else req = buildListingRequest(env, item, s);
+    } catch (e) {
+      await env.DB.prepare(`UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=?`).bind('Could not build request: ' + e.message, now, job.id).run();
+      continue;
+    }
+    const reserve = maxCost(req);
+    const month = monthKey();
+    // Atomic: claim the job only if the reservation still fits in the budget.
+    const claim = await env.DB.prepare(
+      `UPDATE jobs SET state='submitted', reserved=?, cost=0, model=?, month=?, attempts=attempts+1, response_id=NULL, error=NULL, updated_at=?, next_check_at=?
+       WHERE id=? AND state IN ('queued','blocked') AND (${MONTH_SPEND_SQL}) + ? <= ?`
+    ).bind(reserve, req.model, month, now, now + 3000, job.id, month, reserve, s.budget).run();
+    if (!claim.meta || claim.meta.changes !== 1) {
+      const still = await env.DB.prepare(`SELECT state FROM jobs WHERE id=?`).bind(job.id).first();
+      if (still && still.state === 'queued') {
+        await env.DB.prepare(`UPDATE jobs SET state='blocked', updated_at=? WHERE id=?`).bind(now, job.id).run();
+        if (job.kind !== 'listing') await setResearchState(env, item.id);
+      }
+      continue;
+    }
+    slots--;
+    budget.changed = true;
+    if (job.kind !== 'listing') await setResearchState(env, item.id);
+    budget.calls++;
+    let resp;
+    try {
+      resp = await openai(env, 'POST', '/responses', req);
+    } catch (e) {
+      const st = e.status || 0;
+      if (st === 429 && /quota|billing|credit/i.test(e.message)) {
+        await env.DB.prepare(`UPDATE jobs SET state='failed', reserved=0, error=?, updated_at=? WHERE id=?`).bind(e.message, Date.now(), job.id).run();
+        await markItemError(env, item.id, job.kind, friendlyError(e));
+      } else if (st === 429 && job.attempts + 1 < MAX_ATTEMPTS) {
+        // Rate-limited: OpenAI did not run it. Try again later.
+        await env.DB.prepare(`UPDATE jobs SET state='queued', reserved=0, updated_at=?, next_check_at=? WHERE id=?`).bind(Date.now(), Date.now() + 60000, job.id).run();
+      } else if (st >= 400 && st < 500 && st !== 408 && st !== 409) {
+        // Clearly rejected (bad key, bad model, bad parameter): not run, not billed. No automatic resend.
+        await env.DB.prepare(`UPDATE jobs SET state='failed', reserved=0, error=?, updated_at=? WHERE id=?`).bind(e.message, Date.now(), job.id).run();
+        await markItemError(env, item.id, job.kind, friendlyError(e));
+      } else {
+        // Timeout, network drop or server error: OpenAI may or may not have started it.
+        await markUncertain(env, job, 'Unclear whether OpenAI received the request: ' + (e.message || e));
+      }
+      if (job.kind !== 'listing') await setResearchState(env, item.id);
+      continue;
+    }
+    await env.DB.prepare(`UPDATE jobs SET response_id=?, updated_at=? WHERE id=?`).bind(resp.id, Date.now(), job.id).run();
+    if (['completed', 'failed', 'incomplete', 'cancelled'].includes(resp.status)) {
+      await finish(env, { ...job, model: req.model, reserved: reserve, response_id: resp.id }, resp, s);
+    }
+  }
+}
+
+function friendlyError(e) {
+  const m = e.message || '';
+  if (e.status === 401) return 'OpenAI rejected the API key. Check the OPENAI_API_KEY secret in Cloudflare.';
+  if (e.status === 429 && /quota|billing|credit/i.test(m)) return 'OpenAI account is out of credit. Add credit at platform.openai.com (Settings → Billing).';
+  if (e.status === 429) return 'OpenAI is busy (rate limit). Tap Retry in a minute.';
+  if ((e.status === 404 || e.status === 400) && /model/i.test(m)) return 'The AI model is not available to your OpenAI account: ' + m.slice(0, 120);
+  return 'Research failed: ' + m.slice(0, 160);
+}
+
+async function finish(env, job, resp, s) {
+  const claim = await env.DB.prepare(`UPDATE jobs SET state='finishing', updated_at=? WHERE id=? AND state='submitted'`).bind(Date.now(), job.id).run();
+  if (!claim.meta || claim.meta.changes !== 1) return; // another runner is finishing it
+  const reserved = job.reserved || 0;
+  // Actual cost from usage; if OpenAI reported no usage on a failed run, count the reservation.
+  const cost = resp.usage ? costFromResponse(job.model, resp).cost : reserved;
+  const item = await getItem(env, job.item_id);
+  let state = 'failed', err = null;
+  if (resp.status === 'completed') {
+    if (!item) { state = 'done'; err = 'Item was deleted'; }
+    else {
+      try {
+        const data = outputJSON(resp);
+        let r;
+        if (job.kind === 'identify') r = await applyIdentify(env, job, item, data, s);
+        else if (job.kind === 'research') r = await applyResearch(env, job, item, data, resp);
+        else r = await applyListing(env, job, item, data);
+        state = 'done';
+        if (r === 'superseded') err = 'Superseded by a newer result';
+        await updateSummary(env, item.id);
+      } catch (e) { err = 'Could not read AI result: ' + (e.message || e); }
+    }
+  } else {
+    err = (resp.error && resp.error.message) || (resp.incomplete_details && ('Incomplete: ' + resp.incomplete_details.reason)) || ('AI status ' + resp.status);
+  }
+  await env.DB.prepare(`UPDATE jobs SET state=?, cost=?, reserved=0, error=?, updated_at=? WHERE id=?`)
+    .bind(state, cost, err, Date.now(), job.id).run();
+  if (item) {
+    await env.DB.prepare(`UPDATE items SET cost_total=cost_total+? WHERE id=?`).bind(cost, item.id).run();
+    if (state === 'failed') await markItemError(env, item.id, job.kind, ('Research failed: ' + err).slice(0, 200));
+    if (job.kind !== 'listing') await setResearchState(env, item.id);
+    // A listing that was waiting for this research can now be written.
+  }
+}
+
+async function pollSubmitted(env, s, budget) {
+  const now = Date.now();
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM jobs WHERE state='submitted' AND response_id IS NOT NULL AND next_check_at<=? ORDER BY next_check_at LIMIT 8`
+  ).bind(now).all();
+  for (const job of results) {
+    if (budget.calls >= OPENAI_CALLS_PER_RUN) break;
+    budget.calls++;
+    try {
+      const resp = await openai(env, 'GET', '/responses/' + encodeURIComponent(job.response_id));
+      if (resp.status === 'queued' || resp.status === 'in_progress') {
+        const age = now - job.updated_at;
+        if (age > 45 * 60000) {
+          // Far too long: ask OpenAI to stop it, and count the full reservation.
+          budget.calls++;
+          await openai(env, 'POST', `/responses/${encodeURIComponent(job.response_id)}/cancel`).catch(() => {});
+          await markUncertain(env, job, 'Took too long and was cancelled');
+        } else {
+          await env.DB.prepare(`UPDATE jobs SET next_check_at=? WHERE id=?`).bind(now + (age > 120000 ? 15000 : 4000), job.id).run();
+        }
+      } else {
+        await finish(env, job, resp, s);
+        budget.changed = true;
+      }
+    } catch (e) {
+      if (now - job.updated_at > 45 * 60000) await markUncertain(env, job, 'Lost contact with OpenAI: ' + e.message);
+      else await env.DB.prepare(`UPDATE jobs SET next_check_at=? WHERE id=?`).bind(now + 20000, job.id).run();
+    }
+  }
+  // A runner stopped between claiming a job and recording OpenAI's reply: we don't know
+  // whether it was sent, so count it as spent and retry once.
+  const { results: lost } = await env.DB.prepare(
+    `SELECT * FROM jobs WHERE (state='submitted' AND response_id IS NULL AND updated_at<?) OR (state='finishing' AND updated_at<?)`
+  ).bind(now - 120000, now - 300000).all();
+  for (const job of lost) { await markUncertain(env, job, 'Interrupted mid-request'); budget.changed = true; }
+}
+
+export async function processJobs(env, origin, { maxMs = 20000 } = {}) {
+  if (!env.OPENAI_API_KEY) return;
+  const start = Date.now();
+  const s = await getSettings(env);
+  if (!origin) origin = await getMeta(env, 'origin');
+  if (!origin) return; // need the public URL to give OpenAI signed photo links
+  const budget = { calls: 0, changed: false };
+  try {
+    do {
+      await pollSubmitted(env, s, budget);
+      await submitQueued(env, origin, s, budget);
+      if (budget.calls >= OPENAI_CALLS_PER_RUN) break;
+      // Keep looping only while something is running or due within seconds.
+      const pending = await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM jobs WHERE state IN ('submitted','finishing') OR (state='queued' AND next_check_at<=?)`
+      ).bind(Date.now() + 5000).first();
+      if (!pending.n) break;
+      await new Promise((r) => setTimeout(r, 4000));
+    } while (Date.now() - start < maxMs);
+  } finally {
+    if (budget.changed) await refreshBudget(env, s);
+  }
+}
+
+// Throttled kick used from normal requests so results appear quickly while the app is open.
+export async function maybeKick(env, ctx, origin) {
+  const last = parseInt((await getMeta(env, 'last_kick')) || '0', 10);
+  if (Date.now() - last < 3500) return;
+  const active = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE state IN ('queued','submitted','finishing')`).first();
+  if (!active.n) return;
+  await setMeta(env, 'last_kick', String(Date.now()));
+  ctx.waitUntil(processJobs(env, origin, { maxMs: 8000 }).catch(() => {}));
+}
