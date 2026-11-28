@@ -20,6 +20,7 @@ import {
   openai, outputJSON, costFromResponse, cleanValuation
 } from './ai.js';
 import { signedPhotoUrl } from './auth.js';
+import { buildComparison, MARKETS, marketKey, shortTitle, guessCategory, isShippable } from './markets.js';
 
 const MAX_RUNNING = 4;
 const MAX_ATTEMPTS = 3;
@@ -61,20 +62,20 @@ export async function budgetStatus(env, s) {
   return b;
 }
 
-export async function enqueue(env, item, kind, { manual = false, delayMs = 0 } = {}) {
-  // Avoid duplicates: if the same kind of job is already waiting, refresh it instead.
+export async function enqueue(env, item, kind, { manual = false, delayMs = 0, platform = null } = {}) {
+  // Avoid duplicates: if the same job is already waiting, refresh it instead.
   const existing = await env.DB.prepare(
-    `SELECT id FROM jobs WHERE item_id=? AND kind=? AND state IN ('queued','blocked')`
-  ).bind(item.id, kind).first();
+    `SELECT id FROM jobs WHERE item_id=? AND kind=? AND COALESCE(platform,'')=? AND state IN ('queued','blocked')`
+  ).bind(item.id, kind, platform || '').first();
   const now = Date.now();
   if (existing) {
     await env.DB.prepare(`UPDATE jobs SET edit_rev=?, id_rev=?, manual=MAX(manual,?), updated_at=?, next_check_at=? WHERE id=?`)
       .bind(item.edit_rev, item.id_rev, manual ? 1 : 0, now, now + delayMs, existing.id).run();
   } else {
     await env.DB.prepare(
-      `INSERT INTO jobs (id,item_id,kind,state,edit_rev,id_rev,month,manual,created_at,updated_at,next_check_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`
-    ).bind(uid(), item.id, kind, 'queued', item.edit_rev, item.id_rev, monthKey(), manual ? 1 : 0, now, now, now + delayMs).run();
+      `INSERT INTO jobs (id,item_id,kind,state,edit_rev,id_rev,month,manual,created_at,updated_at,next_check_at,platform)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(uid(), item.id, kind, 'queued', item.edit_rev, item.id_rev, monthKey(), manual ? 1 : 0, now, now, now + delayMs, platform).run();
   }
   if (kind !== 'listing') await setResearchState(env, item.id);
 }
@@ -110,25 +111,56 @@ export async function setResearchState(env, itemId) {
   }
 }
 
+export async function bundleMembers(env, bundleId) {
+  const { results } = await env.DB.prepare(`SELECT * FROM items WHERE bundle_id=? ORDER BY num`).bind(bundleId).all();
+  return results;
+}
+
+// Which marketplace option is "the" price shown for an item: the owner's choice if
+// they picked one, otherwise the recommendation. Old (v1) valuations have no options.
+export function mainOption(val, chosen) {
+  if (!val) return null;
+  const opts = val.comparison || [];
+  if (opts.length) return opts.find((o) => o.key === chosen) || opts.find((o) => o.key === val.recommended) || opts[0];
+  return {
+    key: marketKey(val.recommended_platform), platform: val.recommended_platform, list_price: val.list_price,
+    range_low: val.range_low, range_high: val.range_high, quick_sale: val.quick_sale, min_offer: val.min_offer,
+    net: val.est_net, fees: val.est_fees, shipping_cost: val.est_shipping, legacy: true
+  };
+}
+
 // Short, display-ready summary stored on the item so the phone's frequent
 // refreshes never have to parse every item's full research.
 export async function updateSummary(env, itemId) {
   const it = await getItem(env, itemId);
   if (!it) return;
   const id = parseJSON(it.ai_id), val = parseJSON(it.ai_val);
-  const ph = await env.DB.prepare(`SELECT id, COUNT(*) OVER () AS n FROM photos WHERE item_id=? ORDER BY pos, created_at LIMIT 1`).bind(itemId).first();
+  const opt = mainOption(val, it.chosen_platform);
+  let ph = await env.DB.prepare(`SELECT id, COUNT(*) OVER () AS n FROM photos WHERE item_id=? ORDER BY pos, created_at LIMIT 1`).bind(itemId).first();
+  let members = null;
+  if (it.kind === 'bundle') {
+    members = await bundleMembers(env, itemId);
+    if (!ph && members.length) {
+      ph = await env.DB.prepare(`SELECT id, 0 AS n FROM photos WHERE item_id=? ORDER BY pos, created_at LIMIT 1`).bind(members[0].id).first();
+    }
+  }
   const sum = {
-    title: (val && val.identified_as) || (id && id.title) || null,
+    v: 2,
+    title: shortTitle((id && id.short_name) || (val && val.identified_as) || (id && id.title)) || null,
+    model: id ? id.model_number || id.model || null : null,
+    category: guessCategory(id),
     verdict: (val && val.verdict) || (id && id.verdict) || null,
     preliminary: !val,
-    low: val ? val.range_low : id ? id.prelim_low : null,
-    high: val ? val.range_high : id ? id.prelim_high : null,
-    price: (val && val.list_price) || (id && id.prelim_high) || null,
-    net: val ? val.est_net : null,
-    platform: (val && val.recommended_platform) || (id && id.suggested_platform) || null,
+    low: opt ? opt.range_low : id ? id.prelim_low : null,
+    high: opt ? opt.range_high : id ? id.prelim_high : null,
+    price: (opt && opt.list_price) || (id && id.prelim_high) || null,
+    net: opt ? opt.net ?? null : null,
+    platform: (opt && opt.platform) || (id && id.suggested_platform) || null,
     collectible: id ? id.collectible_potential : null,
     idconf: id ? id.id_confidence : null,
-    identified: !!id,
+    identified: !!id || it.kind === 'bundle',
+    bundle_hint: !!((val && val.sell_mode === 'bundle') || (!val && id && id.bundle_hint)),
+    members: members ? members.map((m) => m.num) : null,
     photo: ph ? ph.id : null,
     photos: ph ? ph.n : 0
   };
@@ -156,9 +188,41 @@ async function applyIdentify(env, job, item, data, s) {
   return 'ok';
 }
 
-async function applyResearch(env, job, item, data, resp) {
+// Calculates fees/net for each marketplace and picks the recommendation (see markets.js),
+// then fills the classic single-recommendation fields so older screens still work.
+export function applyComparison(val, idInfo, s) {
+  const cmp = buildComparison(val.options, idInfo, s);
+  val.comparison = cmp.options;
+  val.recommended = cmp.recommended;
+  val.shippable = cmp.shippable;
+  delete val.options;
+  const best = cmp.recommended ? cmp.options.find((o) => o.key === cmp.recommended) : null;
+  if (best) {
+    Object.assign(val, {
+      recommended_platform: best.platform, range_low: best.range_low, range_high: best.range_high,
+      list_price: best.list_price, quick_sale: best.quick_sale, min_offer: best.min_offer, max_price: best.range_high,
+      est_net: best.net, est_fees: best.fees, est_shipping: best.shipping_cost, ship_recommended: MARKETS[best.key].ships
+    });
+    if (val.verdict !== 'blue') {
+      if (val.sell_mode === 'bundle' && best.net < s.minNet) val.verdict = 'yellow';
+      else if (best.net >= s.minNet && val.verdict !== 'green') val.verdict = 'green';
+      else if (best.net < s.minNet && val.verdict === 'green') val.verdict = 'yellow';
+    }
+  } else if (val.verdict === 'green') {
+    val.verdict = 'blue';
+  }
+  return val;
+}
+
+async function applyResearch(env, job, item, data, resp, s) {
   if (item.ai_val_rev != null && job.edit_rev < item.ai_val_rev) return 'superseded';
-  const val = cleanValuation(data, resp);
+  let idInfo = parseJSON(item.ai_id);
+  if (item.kind === 'bundle') {
+    const members = await bundleMembers(env, item.id);
+    const ids = members.map((m) => parseJSON(m.ai_id)).filter(Boolean);
+    idInfo = { size_class: ids.some((x) => !isShippable(x)) ? 'bulky' : 'medium', fragile: false };
+  }
+  const val = applyComparison(cleanValuation(data, resp), idInfo, s);
   await env.DB.prepare(`UPDATE items SET ai_val=?, ai_val_at=?, ai_val_rev=?, research_error=NULL, updated_at=? WHERE id=?`)
     .bind(JSON.stringify(val), Date.now(), job.edit_rev, Date.now(), item.id).run();
   return job.edit_rev < item.edit_rev ? 'stale' : 'ok';
@@ -177,11 +241,30 @@ function listingWarnings(item) {
   return w;
 }
 
+// Listings are kept per marketplace. Older single listings are read as belonging to their platform.
+export function allListings(item) {
+  const map = parseJSON(item.listings, {}) || {};
+  const legacy = parseJSON(item.listing);
+  if (legacy) {
+    const k = marketKey(legacy.platform) || 'facebook';
+    if (!map[k]) map[k] = { ...legacy, rev: item.listing_rev ?? 0, legacy: true };
+  }
+  return map;
+}
+
 async function applyListing(env, job, item, data) {
-  if (item.listing_rev != null && job.edit_rev < item.listing_rev) return 'superseded';
-  data.warnings = listingWarnings(item);
-  await env.DB.prepare(`UPDATE items SET listing=?, listing_at=?, listing_rev=?, updated_at=? WHERE id=?`)
-    .bind(JSON.stringify(data), Date.now(), job.edit_rev, Date.now(), item.id).run();
+  const key = job.platform || marketKey(data.platform) || 'facebook';
+  const map = allListings(item);
+  const cur = map[key];
+  if (cur && cur.rev != null && job.edit_rev < cur.rev) return 'superseded';
+  data.warnings = item.kind === 'bundle' ? [] : listingWarnings(item);
+  if (item.kind === 'bundle' && !item.ai_val) data.warnings.push('Lot price is not researched yet.');
+  map[key] = { ...data, platform: MARKETS[key] ? MARKETS[key].name : data.platform, key, rev: job.edit_rev, at: Date.now(), price: cur && cur.price != null ? cur.price : undefined };
+  // Also keep the classic single "listing" column (the main marketplace) so an older app version still works.
+  const mainKey = item.chosen_platform || key;
+  const main = map[mainKey] || map[key];
+  await env.DB.prepare(`UPDATE items SET listings=?, listing=?, listing_at=?, listing_rev=?, updated_at=? WHERE id=?`)
+    .bind(JSON.stringify(map), JSON.stringify(main), Date.now(), job.edit_rev, Date.now(), item.id).run();
   return 'ok';
 }
 
@@ -224,9 +307,21 @@ async function submitQueued(env, origin, s, budget) {
     }
     let req;
     try {
-      if (job.kind === 'identify') req = buildIdentifyRequest(env, item, await photoUrls(env, item.id, origin), s);
-      else if (job.kind === 'research') req = buildResearchRequest(env, item, s);
-      else req = buildListingRequest(env, item, s);
+      const members = item.kind === 'bundle' ? await bundleMembers(env, item.id) : null;
+      if (job.kind === 'identify') {
+        if (item.kind === 'bundle') throw new Error('Lots are not identified from photos');
+        req = buildIdentifyRequest(env, item, await photoUrls(env, item.id, origin), s);
+      } else if (job.kind === 'research') req = buildResearchRequest(env, item, s, members);
+      else {
+        const val = parseJSON(item.ai_val), id = parseJSON(item.ai_id);
+        const key = job.platform || item.chosen_platform || (val && (val.recommended || marketKey(val.recommended_platform))) || marketKey(id && id.suggested_platform) || 'ebay';
+        const opt = val && (val.comparison || []).find((o) => o.key === key);
+        const existing = allListings(item)[key];
+        const price = (existing && existing.price) || (key === (item.chosen_platform || (val && val.recommended)) ? item.ask_price : null) || (opt && opt.list_price) || (val && val.list_price) || (id && id.prelim_high) || null;
+        if (!job.platform) await env.DB.prepare(`UPDATE jobs SET platform=? WHERE id=?`).bind(key, job.id).run();
+        job.platform = key;
+        req = buildListingRequest(env, item, s, MARKETS[key] ? MARKETS[key].name : key, price, members);
+      }
     } catch (e) {
       await env.DB.prepare(`UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=?`).bind('Could not build request: ' + e.message, now, job.id).run();
       continue;
@@ -303,7 +398,7 @@ async function finish(env, job, resp, s) {
         const data = outputJSON(resp);
         let r;
         if (job.kind === 'identify') r = await applyIdentify(env, job, item, data, s);
-        else if (job.kind === 'research') r = await applyResearch(env, job, item, data, resp);
+        else if (job.kind === 'research') r = await applyResearch(env, job, item, data, resp, s);
         else r = await applyListing(env, job, item, data);
         state = 'done';
         if (r === 'superseded') err = 'Superseded by a newer result';
