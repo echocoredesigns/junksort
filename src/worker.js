@@ -1,21 +1,28 @@
 // JunkSort backend: one Cloudflare Worker serving the phone app and its API.
 import { ensureSchema, getSettings, saveSettings, getMeta, setMeta, parseJSON, SCHEMA_VERSION } from './db.js';
 import { login, checkToken, checkPhotoSig } from './auth.js';
-import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState } from './jobs.js';
+import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState, bundleMembers, allListings, mainOption } from './jobs.js';
+import { MARKETS, marketKey } from './markets.js';
 
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 const LIST_COLS = `id, num, status, research_state, research_error, needs_info, created_at, updated_at, listed_at,
-  sold_price, sold_expenses, location, is_test, condition, ask_price, user_title, summary, edit_rev, ai_val_rev, trash_kind`;
+  sold_price, sold_expenses, location, is_test, condition, ask_price, user_title, summary, edit_rev, ai_val_rev, trash_kind,
+  kind, bundle_id, archived_at, done_at, chosen_platform, listed_on`;
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
 });
 const err = (msg, status = 400) => json({ error: msg }, status);
 
-function category(it) {
-  if (['sold', 'listed', 'ready', 'keep', 'trash'].includes(it.status)) return it.status;
+// One category per item for My Items. Bundle members live inside their lot.
+function category(it, sum) {
+  if (it.bundle_id) return 'in_bundle';
+  if (it.status === 'sold') return 'sold';
+  if (it.archived_at) return 'archived';
+  if (['listed', 'ready', 'keep', 'trash'].includes(it.status)) return it.status;
   if (['queued', 'running', 'budget'].includes(it.research_state)) return 'researching';
   if (it.needs_info) return 'needs_info';
+  if (sum && sum.bundle_hint && it.kind !== 'bundle') return 'bundle';
   return 'awaiting';
 }
 
@@ -23,7 +30,10 @@ function category(it) {
 function listEntry(it) {
   const s = parseJSON(it.summary, {}) || {};
   return {
-    id: it.id, num: it.num, status: it.status, cat: category(it),
+    id: it.id, num: it.num, status: it.status, cat: category(it, s), kind: it.kind || 'item',
+    bundle_id: it.bundle_id || null, archived: !!it.archived_at, done: !!it.done_at,
+    chosen_platform: it.chosen_platform || null, listed_on: parseJSON(it.listed_on, []) || [],
+    model: s.model || null, category: s.category || null, bundle_hint: !!s.bundle_hint, members: s.members || null,
     title: it.user_title || s.title || (it.research_state === 'failed' ? 'Not identified yet' : 'Identifying…'),
     photo: s.photo || null, photos: s.photos || 0,
     verdict: s.verdict || null, preliminary: s.preliminary !== false,
@@ -41,17 +51,52 @@ function listEntry(it) {
 async function fullItem(env, itemId) {
   const it = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
   if (!it) return null;
-  const { results: photos } = await env.DB.prepare(`SELECT id, pos, bytes, created_at FROM photos WHERE item_id=? ORDER BY pos, created_at`).bind(itemId).all();
-  const { results: jobs } = await env.DB.prepare(`SELECT kind, state, cost, error, created_at, updated_at, model FROM jobs WHERE item_id=? ORDER BY created_at DESC LIMIT 20`).bind(itemId).all();
+  const { results: own } = await env.DB.prepare(`SELECT id, pos, bytes, created_at FROM photos WHERE item_id=? ORDER BY pos, created_at`).bind(itemId).all();
+  const { results: jobs } = await env.DB.prepare(`SELECT kind, state, cost, error, created_at, updated_at, model, platform FROM jobs WHERE item_id=? ORDER BY created_at DESC LIMIT 20`).bind(itemId).all();
+  const val = parseJSON(it.ai_val);
+  const listings = allListings(it);
+  for (const k of Object.keys(listings)) listings[k].stale = listings[k].rev != null && listings[k].rev < it.edit_rev;
+  let photos = own.map((p) => ({ ...p, own: true }));
+  let members = null, suggestions = [], bundle = null;
+  if (it.kind === 'bundle') {
+    const ms = await bundleMembers(env, itemId);
+    members = ms.map(listEntry);
+    for (const m of ms) {
+      const { results } = await env.DB.prepare(`SELECT id, pos, bytes, created_at FROM photos WHERE item_id=? ORDER BY pos, created_at`).bind(m.id).all();
+      photos = photos.concat(results.map((p) => ({ ...p, own: false, from_num: m.num })));
+    }
+  }
+  if (it.bundle_id) {
+    const b = await env.DB.prepare(`SELECT ${LIST_COLS} FROM items WHERE id=?`).bind(it.bundle_id).first();
+    bundle = b ? listEntry(b) : null;
+  }
+  // Free bundle suggestions: similar active items already in the inventory (no AI call).
+  const me = listEntry(it);
+  if (!it.bundle_id && !['sold', 'listed'].includes(it.status) && !it.archived_at) {
+    const { results } = await env.DB.prepare(
+      `SELECT ${LIST_COLS} FROM items WHERE id!=? AND bundle_id IS NULL AND archived_at IS NULL AND kind='item' AND status IN ('new','ready','trash','keep') LIMIT 500`
+    ).bind(itemId).all();
+    const mine = (me.category || '').toLowerCase();
+    const words = new Set(String(me.title || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3));
+    const lowValue = (x) => x.high == null || x.high < 30 || x.bundle_hint || ['yellow', 'red'].includes(x.verdict);
+    if (it.kind === 'bundle' || lowValue(me)) {
+      suggestions = results.map(listEntry).filter((x) => {
+        if (!lowValue(x) && it.kind !== 'bundle') return false;
+        const sameCat = mine && x.category && x.category.toLowerCase() === mine;
+        const overlap = String(x.title || '').toLowerCase().split(/[^a-z0-9]+/).some((w) => words.has(w));
+        return sameCat || overlap;
+      }).slice(0, 12);
+    }
+  }
   return {
-    ...listEntry(it),
+    ...me,
     ai_id: parseJSON(it.ai_id), ai_id_at: it.ai_id_at,
-    ai_val: parseJSON(it.ai_val), ai_val_at: it.ai_val_at,
-    listing: parseJSON(it.listing), listing_at: it.listing_at,
-    listing_stale: it.listing_rev != null && it.listing_rev < it.edit_rev,
+    ai_val: val, ai_val_at: it.ai_val_at,
+    main_option: mainOption(val, it.chosen_platform),
+    listings, listing: null,
     user_title: it.user_title, user_notes: it.user_notes, works: it.works,
-    decided_at: it.decided_at, sold_at: it.sold_at, cost_total: it.cost_total,
-    needs_info: !!it.needs_info, photo_list: photos, jobs
+    decided_at: it.decided_at, sold_at: it.sold_at, done_at: it.done_at, archived_at: it.archived_at, cost_total: it.cost_total,
+    needs_info: !!it.needs_info, photo_list: photos, jobs, members, suggestions, bundle
   };
 }
 
@@ -68,6 +113,13 @@ async function state(env, since) {
     out.deleted = del.map((d) => d.id);
     return out;
   }
+  if (await getMeta(env, 'needs_summary_refresh')) {
+    // One-time after upgrading: rebuild short names/summaries (no AI involved).
+    const { results: old } = await env.DB.prepare(`SELECT id FROM items WHERE summary IS NULL OR summary NOT LIKE '%"v":2%' LIMIT 80`).all();
+    for (const r of old) await updateSummary(env, r.id);
+    if (old.length < 80) await setMeta(env, 'needs_summary_refresh', '');
+  }
+  await tidyLots(env);
   const { results } = await env.DB.prepare(`SELECT ${LIST_COLS} FROM items ORDER BY num DESC`).all();
   const storage = await env.DB.prepare(`SELECT COALESCE(SUM(bytes),0) AS b, COUNT(*) AS n FROM photos`).first();
   out.items = results.map(listEntry);
@@ -122,9 +174,10 @@ async function uploadPhoto(env, ctx, request, itemId, photoId, url, origin) {
   await env.DB.prepare(`INSERT OR IGNORE INTO photos (id, item_id, pos, r2_key, bytes, created_at) VALUES (?,?,?,?,?,?)`)
     .bind(photoId, itemId, pos, key, body.byteLength, now).run();
 
-  if (!restore && !forListing) {
+  if (!restore && !forListing && item.kind !== 'bundle') {
     if (created) {
-      await enqueue(env, item, 'identify');
+      // Batch camera: wait a few seconds so extra "same item" shots are included in one identification.
+      await enqueue(env, item, 'identify', { delayMs: url.searchParams.get('batch') === '1' ? 12000 : 0 });
     } else {
       // New identification photos: older identification and prices are now outdated.
       await env.DB.prepare(`UPDATE items SET id_rev=id_rev+1, edit_rev=edit_rev+1 WHERE id=?`).bind(itemId).run();
@@ -137,64 +190,259 @@ async function uploadPhoto(env, ctx, request, itemId, photoId, url, origin) {
   return json({ ok: true, created, item: await fullItem(env, itemId) });
 }
 
+const STATUSES = ['new', 'ready', 'listed', 'sold', 'keep', 'trash'];
+
 async function patchItem(env, ctx, itemId, body, origin) {
   const it = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
   if (!it) return err('Not found', 404);
+  // A bundled item is sold/decided through its lot, never on its own (prevents double counting).
+  if (it.bundle_id && ('status' in body || 'listed_on_add' in body || 'done' in body)) {
+    return err('This item is part of a lot. Open the lot, or remove the item from the lot first.', 409);
+  }
   const sets = [], vals = [];
   const now = Date.now();
-  let meaningful = false, renamed = false;
+  let meaningful = false;
+  const set = (col, v) => { sets.push(col + '=?'); vals.push(v); };
   const str = (v, n) => (v == null || v === '' ? null : String(v).slice(0, n));
   const numv = (v) => (v == null || v === '' ? null : (Number.isFinite(Number(v)) ? Math.round(Number(v) * 100) / 100 : null));
   const changed = (k, v) => (it[k] ?? null) !== (v ?? null);
-  if ('user_title' in body && changed('user_title', str(body.user_title, 200))) { sets.push('user_title=?'); vals.push(str(body.user_title, 200)); meaningful = renamed = true; }
-  if ('user_notes' in body && changed('user_notes', str(body.user_notes, 2000))) { sets.push('user_notes=?'); vals.push(str(body.user_notes, 2000)); meaningful = true; }
+  if ('user_title' in body && changed('user_title', str(body.user_title, 200))) { set('user_title', str(body.user_title, 200)); meaningful = true; }
+  if ('user_notes' in body && changed('user_notes', str(body.user_notes, 2000))) { set('user_notes', str(body.user_notes, 2000)); meaningful = true; }
   if ('condition' in body) {
     const ok = ['New', 'Like new', 'Good', 'Fair', 'Poor', 'Untested', 'For parts'];
     const v = ok.includes(body.condition) ? body.condition : null;
-    if (changed('condition', v)) { sets.push('condition=?'); vals.push(v); meaningful = true; }
+    if (changed('condition', v)) { set('condition', v); meaningful = true; }
   }
-  if ('works' in body && ['yes', 'no', 'unknown'].includes(body.works) && changed('works', body.works)) { sets.push('works=?'); vals.push(body.works); meaningful = true; }
-  if ('location' in body) { sets.push('location=?'); vals.push(str(body.location, 120)); }
-  if ('ask_price' in body) { sets.push('ask_price=?'); vals.push(numv(body.ask_price)); }
-  if ('sold_price' in body) { sets.push('sold_price=?'); vals.push(numv(body.sold_price)); }
-  if ('sold_expenses' in body) { sets.push('sold_expenses=?'); vals.push(numv(body.sold_expenses)); }
-  if ('is_test' in body) { sets.push('is_test=?'); vals.push(body.is_test ? 1 : 0); }
-  if ('listing' in body && body.listing && typeof body.listing === 'object') {
-    const cur = parseJSON(it.listing, {}) || {};
-    const merged = { ...cur, title: str(body.listing.title, 200) ?? cur.title, description: str(body.listing.description, 6000) ?? cur.description, edited: true };
-    sets.push('listing=?'); vals.push(JSON.stringify(merged));
+  if ('works' in body && ['yes', 'no', 'unknown'].includes(body.works) && changed('works', body.works)) { set('works', body.works); meaningful = true; }
+  if ('location' in body) set('location', str(body.location, 120));
+  if ('ask_price' in body) set('ask_price', numv(body.ask_price));
+  if ('sold_price' in body) set('sold_price', numv(body.sold_price));
+  if ('sold_expenses' in body) set('sold_expenses', numv(body.sold_expenses));
+  if ('is_test' in body) set('is_test', body.is_test ? 1 : 0);
+  if ('chosen_platform' in body) {
+    const k = body.chosen_platform && MARKETS[body.chosen_platform] ? body.chosen_platform : null;
+    set('chosen_platform', k);
+    if (k !== it.chosen_platform) set('ask_price', null); // the asking price belongs to the marketplace
   }
-  let wantListing = false;
-  if ('status' in body) {
-    const st = body.status;
-    if (!['new', 'ready', 'listed', 'sold', 'keep', 'trash'].includes(st)) return err('Bad status');
-    sets.push('status=?'); vals.push(st);
-    sets.push('decided_at=?'); vals.push(st === 'new' ? null : now);
-    if (st === 'trash') { sets.push('trash_kind=?'); vals.push(['trash', 'donate'].includes(body.trash_kind) ? body.trash_kind : (it.trash_kind || null)); }
-    if (st === 'listed' && !it.listed_at) { sets.push('listed_at=?'); vals.push(now); }
-    if (st === 'sold' && !it.sold_at) { sets.push('sold_at=?'); vals.push(now); }
-    if ((st === 'ready' || st === 'listed') && !it.listing) wantListing = true;
-  } else if ('trash_kind' in body) {
-    sets.push('trash_kind=?'); vals.push(['trash', 'donate'].includes(body.trash_kind) ? body.trash_kind : null);
+  // Per-marketplace listing edits and prices.
+  const listings = allListings(it);
+  let listingsChanged = false;
+  if (body.listing && typeof body.listing === 'object') {
+    const k = body.listing.key || marketKey(body.listing.platform) || Object.keys(listings)[0];
+    if (k && listings[k]) {
+      listings[k] = { ...listings[k], title: str(body.listing.title, 200) ?? listings[k].title, description: str(body.listing.description, 6000) ?? listings[k].description, edited: true };
+      listingsChanged = true;
+    }
   }
-  if (meaningful) sets.push('edit_rev=edit_rev+1');
-  sets.push('updated_at=?'); vals.push(now);
-  await env.DB.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id=?`).bind(...vals, itemId).run();
+  if (body.listing_price && MARKETS[body.listing_price.key]) {
+    const k = body.listing_price.key;
+    listings[k] = { ...(listings[k] || { key: k, platform: MARKETS[k].name, placeholder: true }), price: numv(body.listing_price.price) };
+    listingsChanged = true;
+  }
+  if (listingsChanged) set('listings', JSON.stringify(listings));
+  // Which marketplaces it is posted on.
+  let listedOn = parseJSON(it.listed_on, []) || [];
+  let status = 'status' in body ? body.status : it.status;
+  // "Undo sale" (a sale recorded by mistake): back to Listed if it is still posted somewhere, else Ready to sell.
+  if (body.undo_sale) {
+    if (it.status !== 'sold') return err('This item is not marked as sold.', 409);
+    status = (parseJSON(it.listed_on, []) || []).length ? 'listed' : 'ready';
+  }
+  if (body.listed_on_add && MARKETS[body.listed_on_add] && !listedOn.includes(body.listed_on_add)) {
+    listedOn.push(body.listed_on_add);
+    if (['new', 'ready'].includes(status)) status = 'listed';
+  }
+  if (body.listed_on_remove) {
+    listedOn = listedOn.filter((k) => k !== body.listed_on_remove);
+    if (!listedOn.length && status === 'listed' && !('status' in body)) status = 'ready';
+  }
+  if ('listed_on_add' in body || 'listed_on_remove' in body) set('listed_on', JSON.stringify(listedOn));
 
-  const fresh = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
-  let kick = false;
-  if (meaningful && fresh.ai_id) {
-    // Corrections make earlier prices outdated. Re-research if the item was being
-    // researched, or the owner corrected its name (the old estimate was for the wrong thing).
-    const active = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE item_id=? AND kind='research' AND state IN ('queued','blocked','submitted','finishing')`).bind(itemId).first();
-    if (fresh.ai_val || active.n || renamed) { await enqueue(env, fresh, 'research', { delayMs: 30000 }); kick = true; }
+  let wantListing = false, soldNow = false;
+  if (status !== it.status) {
+    if (!STATUSES.includes(status)) return err('Bad status');
+    set('status', status);
+    set('decided_at', status === 'new' ? null : now);
+    if (status === 'listed' && !it.listed_at) set('listed_at', now);
+    if (status === 'sold') { if (!it.sold_at) set('sold_at', now); set('archived_at', now); soldNow = true; }
+    if (it.status === 'sold' && status !== 'sold') {
+      // Reversing a sale removes the recorded money so nothing is counted twice.
+      set('archived_at', null); set('done_at', null); set('sold_at', null);
+      if (!('sold_price' in body)) set('sold_price', null);
+      if (!('sold_expenses' in body)) set('sold_expenses', null);
+    }
+    if ((status === 'ready' || status === 'listed') && !Object.keys(listings).length) wantListing = true;
+    if (['new', 'ready', 'listed'].includes(status) && it.done_at) set('done_at', null);
   }
-  if (wantListing) { await enqueue(env, fresh, 'listing'); kick = true; }
-  if (kick) ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
-  return json({ ok: true, item: await fullItem(env, itemId) });
+  if (status === 'trash' && 'trash_kind' in body) set('trash_kind', ['trash', 'donate'].includes(body.trash_kind) ? body.trash_kind : null);
+  else if (status === 'trash' && 'status' in body && body.status === 'trash' && it.status !== 'trash') set('trash_kind', ['trash', 'donate'].includes(body.trash_kind) ? body.trash_kind : (it.trash_kind || null));
+  // Physically done (donated/disposed/put away) and archiving: nothing is ever deleted.
+  if ('done' in body) {
+    if (body.done) { set('done_at', now); set('archived_at', now); } else { set('done_at', null); set('archived_at', null); }
+  }
+  if ('archived' in body && !('done' in body)) set('archived_at', body.archived ? now : null);
+  if (meaningful) set('edit_rev', it.edit_rev + 1);
+  set('updated_at', now);
+  const stmts = [env.DB.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id=?`).bind(...vals, itemId)];
+  if (it.kind === 'bundle' && soldNow) {
+    // Selling a lot marks its items sold in the same transaction (money is recorded once, on the lot).
+    stmts.push(env.DB.prepare(`UPDATE items SET status='sold', sold_at=?, archived_at=?, decided_at=?, sold_price=NULL, sold_expenses=NULL, updated_at=? WHERE bundle_id=?`).bind(now, now, now, now, itemId));
+  }
+  if (it.kind === 'bundle' && it.status === 'sold' && status !== 'sold') {
+    // Undoing a lot sale puts its items back inside the (unsold) lot.
+    stmts.push(env.DB.prepare(`UPDATE items SET status='new', sold_at=NULL, archived_at=NULL, decided_at=NULL, done_at=NULL, updated_at=? WHERE bundle_id=?`).bind(now, itemId));
+  }
+  await env.DB.batch(stmts);
+  if ('chosen_platform' in body) await updateSummary(env, itemId);
+  if (wantListing) {
+    const fresh = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
+    await enqueue(env, fresh, 'listing');
+    ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
+  }
+  // Note: changing condition/works/name/notes does NOT start paid research by itself.
+  // The app offers an "Update price & listing" button instead.
+  const out = await fullItem(env, itemId);
+  return json({ ok: true, item: out, remove_from: soldNow ? listedOn.filter((k) => k !== (body.sold_on || null)) : [] });
+}
+
+// ----- lots (bundles) -----
+// Membership changes use conditional UPDATEs ("only if not already in a lot") and are
+// checked afterwards; if anything didn't apply (e.g. two lots created at the same moment),
+// the change is undone, so an item can never end up in two lots or a half-built lot.
+const LOTTABLE = `kind='item' AND bundle_id IS NULL AND archived_at IS NULL AND status NOT IN ('sold','listed')`;
+const memberCount = async (env, bundleId) => (await env.DB.prepare(`SELECT COUNT(*) AS n FROM items WHERE bundle_id=?`).bind(bundleId).first()).n;
+const pad3 = (n) => '#' + String(n).padStart(3, '0');
+
+async function createBundle(env, ctx, body, origin) {
+  const ids = Array.isArray(body.ids) ? [...new Set(body.ids)].filter((x) => /^[A-Za-z0-9-]{8,64}$/.test(x)).slice(0, 50) : [];
+  if (ids.length < 2) return err('Pick at least 2 items for a lot.');
+  const { results } = await env.DB.prepare(`SELECT * FROM items WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all();
+  if (results.length !== ids.length) return err('Some items were not found.');
+  const bad = results.find((m) => m.kind === 'bundle' || m.bundle_id || ['sold', 'listed'].includes(m.status) || m.archived_at);
+  if (bad) return err(`${pad3(bad.num)} can't go in a lot (already in a lot, listed, sold or archived).`, 409);
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const names = results.sort((a, b) => a.num - b.num).map((m) => (parseJSON(m.summary, {}) || {}).title || m.user_title || pad3(m.num));
+  const title = String(body.name || (names.length === 2 ? `Lot: ${names[0]} + 1 more` : `Lot of ${names.length}: ${names[0]} + ${names.length - 1} more`)).slice(0, 120);
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO items (id, num, created_at, updated_at, status, research_state, is_test, kind, user_title)
+       SELECT ?, COALESCE(MAX(num),0)+1, ?, ?, 'new', 'none', ?, 'bundle', ? FROM items`
+    ).bind(id, now, now, results.some((m) => m.is_test) ? 1 : 0, title),
+    env.DB.prepare(`UPDATE items SET bundle_id=?, updated_at=? WHERE id IN (${ids.map(() => '?').join(',')}) AND ${LOTTABLE}`).bind(id, now, ...ids)
+  ]);
+  if ((await memberCount(env, id)) !== ids.length) {
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE items SET bundle_id=NULL, updated_at=? WHERE bundle_id=?`).bind(Date.now(), id),
+      env.DB.prepare(`DELETE FROM items WHERE id=? AND kind='bundle'`).bind(id)
+    ]);
+    return err('One of those items was changed at the same moment. Nothing was combined; please try again.', 409);
+  }
+  await updateSummary(env, id);
+  const b = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(id).first();
+  if (env.OPENAI_API_KEY && body.research !== false) {
+    await enqueue(env, b, 'research');
+    ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
+  }
+  return json({ ok: true, item: await fullItem(env, id) });
+}
+
+async function editBundle(env, bundleId, body) {
+  const b = await env.DB.prepare(`SELECT * FROM items WHERE id=? AND kind='bundle'`).bind(bundleId).first();
+  if (!b) return err('Lot not found', 404);
+  if (['sold', 'listed'].includes(b.status) || (parseJSON(b.listed_on, []) || []).length) return err('This lot is listed or sold. Take it off the marketplaces (or undo the sale) first.', 409);
+  const add = Array.isArray(body.add) ? [...new Set(body.add)] : [], remove = Array.isArray(body.remove) ? [...new Set(body.remove)] : [];
+  // Validate everything before changing anything.
+  const { results: current } = await env.DB.prepare(`SELECT id FROM items WHERE bundle_id=?`).bind(bundleId).all();
+  const cur = new Set(current.map((r) => r.id));
+  for (const mid of remove) if (!cur.has(mid)) return err('That item is not in this lot.', 409);
+  for (const mid of add) {
+    const m = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(mid).first();
+    if (!m || m.kind === 'bundle' || m.bundle_id || ['sold', 'listed'].includes(m.status) || m.archived_at) return err(`${m ? pad3(m.num) : 'That item'} can't be added to a lot.`, 409);
+  }
+  const finalCount = cur.size - remove.length + add.length;
+  if (finalCount < 2) return err('A lot needs at least 2 items. Use "Split lot" instead.', 409);
+  const now = Date.now();
+  const stmts = [];
+  if (add.length) stmts.push(env.DB.prepare(`UPDATE items SET bundle_id=?, updated_at=? WHERE id IN (${add.map(() => '?').join(',')}) AND ${LOTTABLE}`).bind(bundleId, now, ...add));
+  if (remove.length) stmts.push(env.DB.prepare(`UPDATE items SET bundle_id=NULL, updated_at=? WHERE id IN (${remove.map(() => '?').join(',')}) AND bundle_id=?`).bind(now, ...remove, bundleId));
+  // The lot changed: its price research and listings are now outdated.
+  stmts.push(env.DB.prepare(`UPDATE items SET edit_rev=edit_rev+1, updated_at=? WHERE id=?`).bind(now, bundleId));
+  await env.DB.batch(stmts);
+  if ((await memberCount(env, bundleId)) !== finalCount) {
+    // Something changed in parallel: put back exactly the members we started with.
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE items SET bundle_id=NULL, updated_at=? WHERE bundle_id=? AND id NOT IN (${[...cur].map(() => '?').join(',') || "''"})`).bind(Date.now(), bundleId, ...cur),
+      env.DB.prepare(`UPDATE items SET bundle_id=?, updated_at=? WHERE id IN (${[...cur].map(() => '?').join(',')}) AND (bundle_id IS NULL OR bundle_id=?)`).bind(bundleId, Date.now(), ...cur, bundleId)
+    ]);
+    return err('An item was changed at the same moment. The lot was left as it was; please try again.', 409);
+  }
+  await updateSummary(env, bundleId);
+  return json({ ok: true, item: await fullItem(env, bundleId) });
+}
+
+async function dissolveBundle(env, bundleId, { force = false } = {}) {
+  const b = await env.DB.prepare(`SELECT * FROM items WHERE id=? AND kind='bundle'`).bind(bundleId).first();
+  if (!b) return err('Lot not found', 404);
+  if (b.status === 'sold') return err('A sold lot can\'t be split. Undo the sale first if it was recorded by mistake.', 409);
+  const listedOn = parseJSON(b.listed_on, []) || [];
+  if (!force && (b.status === 'listed' || listedOn.length)) {
+    return err(`This lot is still listed on ${listedOn.map((k) => (MARKETS[k] || {}).name || k).join(', ') || 'a marketplace'}. Remove the listing there, tap "Listed on …" to undo it, then split the lot.`, 409);
+  }
+  const now = Date.now();
+  const { results: members } = await env.DB.prepare(`SELECT id FROM items WHERE bundle_id=? ORDER BY num`).bind(bundleId).all();
+  // One transaction: free the items, keep any lot-only photos (moved to the first item), remove the lot record.
+  // Spending history stays in the jobs table.
+  const stmts = [env.DB.prepare(`UPDATE items SET bundle_id=NULL, updated_at=? WHERE bundle_id=?`).bind(now, bundleId)];
+  if (members.length) stmts.push(env.DB.prepare(`UPDATE photos SET item_id=? WHERE item_id=?`).bind(members[0].id, bundleId));
+  stmts.push(
+    env.DB.prepare(`UPDATE jobs SET state='canceled' WHERE item_id=? AND state IN ('queued','blocked')`).bind(bundleId),
+    env.DB.prepare(`DELETE FROM items WHERE id=?`).bind(bundleId),
+    env.DB.prepare(`INSERT OR REPLACE INTO deleted (id, at) VALUES (?, ?)`).bind(bundleId, now)
+  );
+  await env.DB.batch(stmts);
+  for (const m of members) await updateSummary(env, m.id);
+  return json({ ok: true, freed: members.length });
+}
+
+// Safety net: an unsold, unlisted lot left with fewer than 2 items (e.g. one was deleted)
+// is split automatically so nothing is stuck in a half-empty lot.
+async function tidyLots(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT b.id FROM items b WHERE b.kind='bundle' AND b.status NOT IN ('sold','listed')
+       AND (SELECT COUNT(*) FROM items m WHERE m.bundle_id=b.id) < 2`).all();
+  for (const r of results) await dissolveBundle(env, r.id, { force: true });
+}
+
+async function bulk(env, body) {
+  const ids = Array.isArray(body.ids) ? body.ids.slice(0, 200) : [];
+  const now = Date.now();
+  let changed = 0, skipped = 0;
+  for (const id of ids) {
+    const it = await env.DB.prepare(`SELECT id, status, bundle_id FROM items WHERE id=?`).bind(id).first();
+    if (!it) { skipped++; continue; }
+    let q = null;
+    if (body.action === 'archive') q = env.DB.prepare(`UPDATE items SET archived_at=?, updated_at=? WHERE id=?`).bind(now, now, id);
+    else if (body.action === 'restore') q = env.DB.prepare(`UPDATE items SET archived_at=NULL, done_at=NULL, updated_at=? WHERE id=? AND status!='sold'`).bind(now, id);
+    else if (body.action === 'done') {
+      if (it.bundle_id || !['trash', 'keep'].includes(it.status)) { skipped++; continue; }
+      q = env.DB.prepare(`UPDATE items SET done_at=?, archived_at=?, updated_at=? WHERE id=?`).bind(now, now, now, id);
+    } else return err('Unknown action');
+    const r = await q.run();
+    r.meta && r.meta.changes ? changed++ : skipped++;
+  }
+  return json({ ok: true, changed, skipped });
 }
 
 async function deleteItem(env, itemId) {
+  const row = await env.DB.prepare(`SELECT kind, bundle_id FROM items WHERE id=?`).bind(itemId).first();
+  if (row && row.kind === 'bundle') {
+    // Deleting a lot never deletes its items: free them first.
+    await env.DB.prepare(`UPDATE items SET bundle_id=NULL, updated_at=? WHERE bundle_id=?`).bind(Date.now(), itemId).run();
+  }
+  if (row && row.bundle_id) {
+    await env.DB.prepare(`UPDATE items SET edit_rev=edit_rev+1, updated_at=? WHERE id=?`).bind(Date.now(), row.bundle_id).run();
+  }
   const { results } = await env.DB.prepare(`SELECT r2_key FROM photos WHERE item_id=?`).bind(itemId).all();
   if (results.length) await env.PHOTOS.delete(results.map((r) => r.r2_key));
   // Job rows are kept on purpose: they are the spending record for the monthly budget.
@@ -204,13 +452,14 @@ async function deleteItem(env, itemId) {
     env.DB.prepare(`DELETE FROM items WHERE id=?`).bind(itemId),
     env.DB.prepare(`INSERT OR REPLACE INTO deleted (id, at) VALUES (?, ?)`).bind(itemId, Date.now())
   ]);
+  if (row && row.bundle_id) { await updateSummary(env, row.bundle_id); await tidyLots(env); }
   return json({ ok: true });
 }
 
 const ITEM_COLS = ['id', 'num', 'created_at', 'updated_at', 'status', 'research_state', 'research_error', 'needs_info', 'condition', 'works',
   'user_title', 'user_notes', 'location', 'ai_id', 'ai_id_at', 'ai_val', 'ai_val_at', 'ai_val_rev', 'edit_rev', 'listing', 'listing_at',
   'ask_price', 'trash_kind', 'decided_at', 'listed_at', 'sold_at', 'sold_price', 'sold_expenses', 'cost_total', 'is_test',
-  'id_rev', 'ai_id_rev', 'listing_rev'];
+  'id_rev', 'ai_id_rev', 'listing_rev', 'kind', 'bundle_id', 'archived_at', 'done_at', 'chosen_platform', 'listings', 'listed_on'];
 
 // Import is safe to repeat: an item is only replaced if the backup copy is at least as new.
 async function importBackup(env, body) {
@@ -221,12 +470,13 @@ async function importBackup(env, body) {
     const row = {};
     for (const c of ITEM_COLS) {
       let v = raw[c];
-      if (['ai_id', 'ai_val', 'listing'].includes(c) && v && typeof v === 'object') v = JSON.stringify(v);
+      if (['ai_id', 'ai_val', 'listing', 'listings', 'listed_on'].includes(c) && v && typeof v === 'object') v = JSON.stringify(v);
       row[c] = v === undefined ? null : v;
     }
     row.status = row.status || 'new';
     row.research_state = ['queued', 'running', 'budget'].includes(row.research_state) ? (row.ai_id ? 'done' : 'none') : (row.research_state || 'done');
     row.works = row.works || 'unknown';
+    row.kind = row.kind || 'item';
     row.needs_info = row.needs_info ? 1 : 0; row.is_test = row.is_test ? 1 : 0;
     row.edit_rev = row.edit_rev || 0; row.id_rev = row.id_rev || 0; row.cost_total = row.cost_total || 0;
     row.created_at = row.created_at || Date.now(); row.updated_at = row.updated_at || Date.now();
@@ -309,6 +559,12 @@ async function api(request, env, ctx, url) {
     return json({ ok: true, deleted: results.length });
   }
 
+  if (path === '/api/bundles' && method === 'POST') return createBundle(env, ctx, await request.json().catch(() => ({})), origin);
+  m = path.match(/^\/api\/bundles\/([A-Za-z0-9-]+)$/);
+  if (m && method === 'PATCH') return editBundle(env, m[1], await request.json().catch(() => ({})));
+  if (m && method === 'DELETE') return dissolveBundle(env, m[1]);
+  if (path === '/api/bulk' && method === 'POST') return bulk(env, await request.json().catch(() => ({})));
+
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/photos\/([A-Za-z0-9-]+)$/);
   if (m && method === 'PUT') return uploadPhoto(env, ctx, request, m[1], m[2], url, origin);
 
@@ -326,12 +582,23 @@ async function api(request, env, ctx, url) {
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/run$/);
   if (m && method === 'POST') {
     const body = await request.json().catch(() => ({}));
-    const kind = ['identify', 'research', 'listing'].includes(body.kind) ? body.kind : 'research';
+    const kind = ['identify', 'research', 'listing', 'refresh'].includes(body.kind) ? body.kind : 'research';
     const it = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(m[1]).first();
     if (!it) return err('Not found', 404);
     if (!env.OPENAI_API_KEY) return err('OpenAI key is not set up in Cloudflare yet.', 500);
+    if (kind === 'identify' && it.kind === 'bundle') return err('Lots are priced from their items, not identified.', 400);
     if (kind !== 'listing') await env.DB.prepare(`UPDATE items SET research_error=NULL WHERE id=?`).bind(it.id).run();
-    await enqueue(env, it, kind, { manual: true });
+    if (kind === 'refresh') {
+      // "Update price & listing": one research request, then rewrite existing listings once it finishes.
+      await enqueue(env, it, 'research', { manual: true });
+      const ls = allListings(it);
+      for (const k of Object.keys(ls)) if (MARKETS[k] && ls[k].title) await enqueue(env, it, 'listing', { manual: true, platform: k });
+    } else if (kind === 'listing') {
+      const k = body.platform && MARKETS[body.platform] ? body.platform : null;
+      await enqueue(env, it, 'listing', { manual: true, platform: k });
+    } else {
+      await enqueue(env, it, kind, { manual: true });
+    }
     if (kind !== 'listing') await setResearchState(env, it.id);
     ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
     return json({ ok: true, item: await fullItem(env, it.id) });

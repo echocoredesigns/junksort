@@ -2,7 +2,7 @@
 // The schema is created/upgraded automatically on first request, so there is
 // no separate "run migrations" step for the owner to perform.
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const MIGRATIONS = {
   1: [
@@ -80,15 +80,68 @@ const MIGRATIONS = {
   ]
 };
 
+// Version 2 (JunkSort 2.0): marketplaces, bundles, archiving. Additive only:
+// older code keeps working with these columns present, so a rollback is safe.
+// Each column is added only if missing, so re-running is harmless.
+const V2_COLUMNS = [
+  ['items', 'kind', "TEXT NOT NULL DEFAULT 'item'"],
+  ['items', 'bundle_id', 'TEXT'],
+  ['items', 'archived_at', 'INTEGER'],
+  ['items', 'done_at', 'INTEGER'],
+  ['items', 'chosen_platform', 'TEXT'],
+  ['items', 'listings', 'TEXT'],
+  ['items', 'listed_on', 'TEXT'],
+  ['jobs', 'platform', 'TEXT']
+];
+
+// Safe if two Worker instances migrate at the same moment: each column is added on
+// its own, "duplicate column" errors from a parallel run are ignored, and the version
+// number is only written after re-checking that every column really exists.
+async function columnsOf(env, table) {
+  const { results } = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+  return new Set(results.map((c) => c.name));
+}
+
+async function migrateV2(env) {
+  for (const [table, col, def] of V2_COLUMNS) {
+    if ((await columnsOf(env, table)).has(col)) continue;
+    try {
+      await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run();
+    } catch (e) {
+      if (!/duplicate column/i.test(String(e && e.message))) throw e; // another instance added it first
+    }
+  }
+  for (const [table, col] of V2_COLUMNS) {
+    if (!(await columnsOf(env, table)).has(col)) throw new Error(`Upgrade incomplete: ${table}.${col} missing`);
+  }
+  await env.DB.batch([
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS items_bundle ON items(bundle_id)`),
+    env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('needs_summary_refresh', '1')`),
+    env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')`)
+  ]);
+}
+
 const migrated = new WeakSet();
 
 export async function ensureSchema(env) {
+  if (migrated.has(env.DB)) return;
+  try {
+    await runMigrations(env);
+  } catch (e) {
+    // A parallel instance may have been migrating at the same time: re-check once.
+    await new Promise((r) => setTimeout(r, 300));
+    await runMigrations(env);
+  }
+}
+
+async function runMigrations(env) {
   if (migrated.has(env.DB)) return;
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`).run();
   const row = await env.DB.prepare(`SELECT value FROM meta WHERE key='schema_version'`).first();
   let current = row ? parseInt(row.value, 10) : 0;
   while (current < SCHEMA_VERSION) {
     const next = current + 1;
+    if (next === 2) { await migrateV2(env); current = 2; continue; }
     const stmts = MIGRATIONS[next].map((s) => env.DB.prepare(s));
     stmts.push(env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).bind(String(next)));
     await env.DB.batch(stmts);
@@ -111,7 +164,11 @@ export const DEFAULT_SETTINGS = {
   city: 'Cheektowaga',
   region: 'New York',
   minNet: 20,
-  shipPref: 'local',          // local | balanced | shipping
+  shipPref: 'local',          // legacy (v1); replaced by marketPref
+  marketPref: 'ebay',         // ebay | balanced | local
+  markets: { ebay: true, facebook: true, vinted: true, mercari: false, poshmark: false, craigslist: false, offerup: false },
+  camera: 'batch',            // batch (in-app camera) | phone (phone's camera app)
+  freeShipping: false,        // false = buyer pays shipping (default); true = owner offers free shipping
   budget: 10,                 // US dollars per calendar month (hard cap)
   idQuality: 'best',          // best | economy
   autoResearch: true,
@@ -126,7 +183,7 @@ export async function getSettings(env) {
   const raw = await getMeta(env, 'settings');
   let s = {};
   try { s = raw ? JSON.parse(raw) : {}; } catch { s = {}; }
-  return { ...DEFAULT_SETTINGS, ...s };
+  return { ...DEFAULT_SETTINGS, ...s, markets: { ...DEFAULT_SETTINGS.markets, ...(s.markets || {}) } };
 }
 
 export async function saveSettings(env, patch) {
@@ -144,6 +201,15 @@ export async function saveSettings(env, patch) {
   if ('priceDrops' in patch) clean.priceDrops = !!patch.priceDrops;
   if ('dropEveryDays' in patch) clean.dropEveryDays = num(patch.dropEveryDays, 1, 90, cur.dropEveryDays);
   if ('dropPercent' in patch) clean.dropPercent = num(patch.dropPercent, 1, 75, cur.dropPercent);
+  if ('marketPref' in patch && ['ebay', 'balanced', 'local'].includes(patch.marketPref)) clean.marketPref = patch.marketPref;
+  if ('freeShipping' in patch) clean.freeShipping = !!patch.freeShipping;
+  if ('camera' in patch && ['batch', 'phone'].includes(patch.camera)) clean.camera = patch.camera;
+  if (patch.markets && typeof patch.markets === 'object') {
+    const m = { ...clean.markets };
+    for (const k of Object.keys(DEFAULT_SETTINGS.markets)) if (k in patch.markets) m[k] = !!patch.markets[k];
+    if (!Object.values(m).some(Boolean)) m.ebay = true; // at least one marketplace
+    clean.markets = m;
+  }
   if ('testMode' in patch) clean.testMode = !!patch.testMode;
   if ('giveUpDays' in patch) clean.giveUpDays = num(patch.giveUpDays, 3, 365, cur.giveUpDays);
   await setMeta(env, 'settings', JSON.stringify(clean));

@@ -63,7 +63,9 @@ const en = (...vals) => ({ type: 'string', enum: vals });
 
 export const ID_SCHEMA = obj({
   item_type: S('string'),
+  short_name: S('string'),
   title: S('string'),
+  category: S('string'),
   brand: STR_N,
   manufacturer: STR_N,
   model: STR_N,
@@ -85,9 +87,25 @@ export const ID_SCHEMA = obj({
   value_confidence: en('high', 'medium', 'low'),
   suggested_platform: S('string'),
   ship_recommended: S('boolean'),
+  bundle_hint: S('boolean'),
   verdict: en('green', 'yellow', 'red', 'blue'),
   donate_ok: S('boolean'),
   summary: S('string')
+});
+
+const OPTION = obj({
+  platform: S('string'),
+  viable: S('boolean'),
+  list_price: N,
+  range_low: N,
+  range_high: N,
+  quick_sale: N,
+  min_offer: N,
+  shipping_cost: N,
+  shipping_paid_by: en('buyer', 'seller', 'none'),
+  packaging_cost: N,
+  demand: en('strong', 'moderate', 'weak'),
+  why: S('string')
 });
 
 export const VAL_SCHEMA = obj({
@@ -101,18 +119,7 @@ export const VAL_SCHEMA = obj({
     date: STR_N,
     note: STR_N
   })),
-  range_low: N,
-  range_high: N,
-  quick_sale: N,
-  list_price: N,
-  max_price: N,
-  min_offer: N,
-  recommended_platform: S('string'),
-  ship_recommended: S('boolean'),
-  est_fees: N,
-  est_shipping: N,
-  est_net: N,
-  alternatives: arr(obj({ platform: S('string'), price_low: N, price_high: N, est_net: N, note: STR_N })),
+  options: arr(OPTION),
   verdict: en('green', 'yellow', 'red', 'blue'),
   sell_mode: en('individual', 'bundle', 'not_worth', 'needs_id'),
   confidence: en('high', 'medium', 'low'),
@@ -133,25 +140,29 @@ export const LISTING_SCHEMA = obj({
 const RULES = `Hard rules:
 - Never invent model numbers, specifications, dates, materials or condition details. If something is not visible or not known, use null or say "unknown".
 - Never state or imply the item works unless the owner confirmed "works: yes". If works is "unknown", treat it as untested.
-- Never invent prices, sales, listings, links or sources.
-- Avoid false precision: round prices to sensible whole dollars and give ranges.
+- Never invent prices, sales, listings, links or sources. Never claim you saw Facebook Marketplace listings unless a search result actually showed them.
+- Avoid false precision: round prices to sensible whole dollars and give ranges. Do not give numeric probabilities of selling or guaranteed selling times.
 - Never recommend trashing an item that could be rare, collectible or valuable just because an early estimate is low; use verdict "blue" (needs more research) instead.
-- Prefer donating usable items over trashing them.`;
+- Prefer donating usable items over trashing them, and suggest bundling (bundle_hint / sell_mode "bundle") when low-value items would sell better as a lot with similar items.`;
+
+const MKT_NAMES = { ebay: 'eBay', facebook: 'Facebook Marketplace', vinted: 'Vinted', mercari: 'Mercari', poshmark: 'Poshmark', craigslist: 'Craigslist', offerup: 'OfferUp' };
+export const enabledMarkets = (s) => Object.keys(MKT_NAMES).filter((k) => s.markets && s.markets[k]).map((k) => MKT_NAMES[k]);
 
 const SELLING = (s) => `Owner context:
-- Local market: ${s.city || ''} ${s.region || ''} ZIP ${s.zip} (USA). Local pickup is preferred.
-- Shipping preference: ${s.shipPref === 'local' ? 'strongly prefer local pickup; recommend shipping only when net proceeds are clearly higher or the item is small and easy to ship' : s.shipPref === 'balanced' ? 'balanced between local pickup and shipping' : 'happy to ship when it nets more money'}.
-- Minimum worthwhile net proceeds: $${s.minNet}.
-- The owner is decluttering, not running a business: weigh selling effort and time heavily.
-Marketplace guidance (examples, not rigid rules):
-- Facebook Marketplace (local, cash, ~0% fees for local pickup): bulky appliances, furniture, heavy tools, lawn equipment, large household items, anything awkward to package.
-- eBay (approx. 13-15% total fees, buyer usually pays shipping or seller pays ~$5-20 for small items): collectibles, watches, small electronics, video games, rare items, replacement parts, small items with nationwide demand.
-- Mercari (approx. 10-13%), Poshmark (approx. 20%), Vinted (no seller fee) for clothing/accessories where appropriate. Craigslist/OfferUp as local alternatives.
-- Do not recommend eBay just because its advertised prices are higher. Compare estimated NET proceeds after fees, shipping and packaging, and the effort involved. Heavy, bulky or fragile items need a much larger advantage to justify shipping; small easy-to-ship items need only a modest advantage.
-- Facebook Marketplace sold prices are usually not public. Estimate local value from local asking prices, comparable used prices, completed sales elsewhere, retail price, age, condition and brand, and label it as an estimate.
-Verdicts: green = worth selling individually (net >= $${s.minNet}); yellow = borderline or better bundled; red = low value (donate/trash suggested); blue = needs more identification or research.`;
+- Location: ${s.city || ''} ${s.region || ''} ZIP ${s.zip} (USA).
+- Marketplaces the owner uses: ${enabledMarkets(s).join(', ')}. Only consider these.
+- Preference: ${s.marketPref === 'ebay' ? 'PREFER eBay for anything reasonably easy to ship: its national audience means items actually sell. Use local pickup for heavy, bulky, fragile or cheap items that are impractical to ship.' : s.marketPref === 'local' ? 'prefer local pickup when practical; ship only when clearly better.' : 'balanced: pick whatever is most likely to sell for a good net amount.'}
+- Minimum worthwhile net proceeds: $${s.minNet}. The owner is decluttering, not running a business: an item that actually sells beats a slightly higher theoretical profit that sits unsold for months.
+Marketplace rules:
+- Facebook Marketplace, Craigslist and OfferUp: LOCAL PICKUP ONLY (no shipping, $0 fees, shipping_paid_by "none"). Best for heavy, bulky, fragile or inexpensive items that are impractical to ship.
+- eBay: national audience. Best for collectibles, specialized or discontinued electronics, replacement parts, branded merchandise and anything easy to ship with national demand. Usually buyer pays calculated shipping.
+- Vinted (US): clothing, shoes, hats, accessories and similar; 0% seller fee, buyer pays shipping via prepaid label. Mark not viable for other categories.
+- Mercari / Poshmark: only when genuinely suitable (Poshmark: fashion; buyer pays the label up to 5 lb).
+- Do not favor Facebook just because it avoids shipping or shows a slightly higher theoretical net. Weigh audience size, collector demand, how likely a buyer is to be found, shipping difficulty and effort.
+- Facebook sold prices are not public: estimate local value from accessible local asking prices, eBay sold prices, retail prices and condition, and say it is an estimate.
+Verdicts: green = worth selling individually (net >= $${s.minNet}); yellow = borderline or worth bundling; red = low value (donate/trash suggested); blue = needs more identification or research.`;
 
-function itemContext(item, s) {
+function itemContext(item) {
   const id = item.ai_id ? JSON.parse(item.ai_id) : null;
   return {
     owner_corrected_name: item.user_title || null,
@@ -162,11 +173,22 @@ function itemContext(item, s) {
   };
 }
 
+function memberContext(m) {
+  const id = m.ai_id ? JSON.parse(m.ai_id) : null;
+  const val = m.ai_val ? JSON.parse(m.ai_val) : null;
+  return {
+    number: m.num, name: m.user_title || (id && (id.short_name || id.title)) || 'unknown',
+    condition: m.condition || 'not specified', works: m.works || 'unknown',
+    identification: id && { item_type: id.item_type, brand: id.brand, model: id.model, model_number: id.model_number, size_class: id.size_class, visible_condition: id.visible_condition },
+    individual_estimate: val ? { evidence: (val.evidence || []).slice(0, 4), options: val.options || null, range_low: val.range_low, range_high: val.range_high } : (id ? { prelim_low: id.prelim_low, prelim_high: id.prelim_high } : null)
+  };
+}
+
 export function buildIdentifyRequest(env, item, photoUrls, s) {
   const model = s.idQuality === 'economy' ? env.MODEL_ECONOMY : env.MODEL_BEST;
   const content = [{
     type: 'input_text',
-    text: `Identify this item from the owner's photos and give a quick preliminary resale estimate.\nOwner info (may be empty): ${JSON.stringify(itemContext(item, s))}\nIf the owner corrected the name, trust the owner.`
+    text: `Identify this item from the owner's photos and give a quick preliminary resale estimate.\nOwner info (may be empty): ${JSON.stringify(itemContext(item))}\nIf the owner corrected the name, trust the owner.`
   }];
   photoUrls.slice(0, 6).forEach((url, i) => content.push({ type: 'input_image', image_url: url, detail: i < 4 ? 'high' : 'low' }));
   return {
@@ -176,41 +198,61 @@ export function buildIdentifyRequest(env, item, photoUrls, s) {
     reasoning: { effort: 'low' },
     max_output_tokens: 4000,
     input: [
-      { role: 'developer', content: `You are the identification and pricing assistant in JunkSort, a personal declutter app.\nYour job: identify the photographed item as precisely as the photos allow, note visible condition, accessories and missing parts, judge collectibility, and give a rough preliminary used-resale range in USD for the most practical way to sell it.\nIf you need more photos to identify or value it, list each one specifically in needs_photos (e.g. "Photograph the manufacturer's label", "Photograph the model number plate", "Photograph the underside", "Photograph the hallmark or signature", "Photograph the accessories", "Photograph the damaged area"). Keep needs_photos empty when identification is already clear.\nPreliminary values are AI estimates without web research; say so in prelim_basis.\n${RULES}\n${SELLING(s)}` },
+      { role: 'developer', content: `You are the identification and pricing assistant in JunkSort, a personal declutter app.\nYour job: identify the photographed item as precisely as the photos allow, note visible condition, accessories and missing parts, judge collectibility, and give a rough preliminary used-resale range in USD for the most practical way to sell it.\nshort_name: a SHORT recognizable product name for an inventory list, max 40 characters, e.g. "ZOSI Wireless Security Recorder" or "New Era Royals Bucket Hat". Include a model number only if confidently identified and useful. No condition, accessories or uncertainty in short_name. title: a fuller descriptive name. category: a short general category such as "Hats & caps", "Video games", "Kitchen", "Security & networking".\nIf you need more photos to identify or value it, list each one specifically in needs_photos (e.g. "Photograph the manufacturer's label", "Photograph the model number plate", "Photograph the underside", "Photograph the hallmark or signature", "Photograph the accessories", "Photograph the damaged area"). Keep needs_photos empty when identification is already clear.\nPreliminary values are AI estimates without web research; say so in prelim_basis.\n${RULES}\n${SELLING(s)}` },
       { role: 'user', content }
     ],
     text: { format: { type: 'json_schema', name: 'identification', strict: true, schema: ID_SCHEMA } }
   };
 }
 
-export function buildResearchRequest(env, item, s) {
+const RESEARCH_INSTRUCTIONS = (s, today, searches) => `You are the resale research assistant in JunkSort. Today is ${today}.
+Use web search (at most ${searches} targeted searches in total) to find realistic resale evidence, then compare the owner's marketplaces in ONE answer. Reuse the same evidence across marketplaces: eBay sold listings are good national evidence; do not run a separate search per marketplace.
+Prioritize actual completed sales. In evidence, classify each data point honestly: "sold" ONLY for confirmed completed sales; "asking" for current listing prices; "retail" for new retail prices; "comparable" for similar-but-not-identical items. Include the exact URL you actually found; if you do not have the real URL, set url to null. Never fabricate.
+options: one entry per marketplace from the owner's list that is relevant to this item (include both eBay and Facebook Marketplace whenever both are viable; include Vinted for suitable clothing/accessories; set viable=false with a short reason when a listed marketplace does not suit the item). For each: list_price = recommended asking price there; range_low/range_high = realistic selling range there; quick_sale; min_offer = lowest offer worth accepting; shipping_cost = rough typical label cost for this item's size/weight, or null if you cannot estimate it (0 for local pickup); shipping_paid_by = "buyer" for shipping marketplaces (the owner wants buyers to pay shipping) or "none" for local pickup; when judging demand, consider the buyer's total cost including shipping; packaging_cost = box/padding cost (0 for local); demand = strong/moderate/weak for this item on that marketplace (audience size, collector demand, how likely a buyer is to be found); why = one short sentence. Do NOT calculate fees or net proceeds; the app does that.
+If completed-sales data is unavailable, still give a useful, clearly labeled estimate. If evidence is weak, set confidence to low and explain briefly.
+sell_mode: individual / bundle (sell as a lot with similar items) / not_worth / needs_id.
+explanation: 1-2 plain-English sentences on the recommendation.
+${RULES}
+${SELLING(s)}`;
+
+function searchTool(s) {
+  return {
+    type: 'web_search',
+    search_context_size: 'low',
+    user_location: { type: 'approximate', country: 'US', city: s.city || 'Buffalo', region: s.region || 'New York' }
+  };
+}
+
+export function buildResearchRequest(env, item, s, members = null) {
   const today = new Date().toISOString().slice(0, 10);
+  const bundle = Array.isArray(members);
+  const searches = bundle ? 2 : 4;
+  const user = bundle
+    ? `This is a LOT/BUNDLE of ${members.length} items the owner wants to sell together. Estimate realistic prices for the whole lot (do NOT simply add up individual values; apply a realistic bundle discount and consider whether buyers want this combination). Reuse the individual research below and search only if needed.\nOwner notes: ${JSON.stringify({ name: item.user_title, notes: item.user_notes })}\nItems in the lot: ${JSON.stringify(members.map(memberContext))}`
+    : `Item details: ${JSON.stringify(itemContext(item))}`;
   return {
     model: env.MODEL_RESEARCH,
     background: true,
     store: true,
     reasoning: { effort: 'low' },
     max_output_tokens: 8000,
-    max_tool_calls: 4,
-    tools: [{
-      type: 'web_search',
-      search_context_size: 'low',
-      user_location: { type: 'approximate', country: 'US', city: s.city || 'Buffalo', region: s.region || 'New York' }
-    }],
+    max_tool_calls: searches,
+    tools: [searchTool(s)],
     include: ['web_search_call.action.sources'],
     input: [
-      { role: 'developer', content: `You are the resale research assistant in JunkSort. Today is ${today}.\nUse web search (at most 4 targeted searches) to find realistic resale evidence for the item, then recommend the easiest way for the owner to realistically get the most net money.\nChoose sources appropriate to the item: e.g. eBay sold/completed and current listings, Facebook Marketplace or Craigslist/OfferUp listings when publicly visible, Mercari, Poshmark, Vinted, specialist resale sites, and current retail prices. Do not search every marketplace.\nPrioritize actual completed sales. In evidence, classify each data point honestly: "sold" ONLY for confirmed completed sales; "asking" for current listing prices; "retail" for new retail prices; "comparable" for similar-but-not-identical items. Include the exact URL you actually found for each point; if you do not have the real URL, set url to null. Never fabricate.\nIf completed-sales data is unavailable, still give a useful, clearly labeled estimate based on the available evidence. If evidence is weak, set confidence to low and explain the uncertainty briefly.\nPrices: range_low/range_high = realistic selling range on the recommended platform; quick_sale = price likely to sell within days; list_price = recommended asking price; max_price = realistic best case; min_offer = lowest offer worth accepting; est_net = expected money in hand after fees, shipping and packaging.\nalternatives = 1-3 other realistic platforms with their ranges and estimated net.\nsell_mode: individual / bundle (sell with similar items) / not_worth / needs_id.\nexplanation: 1-2 plain-English sentences, e.g. "Bulky appliance. Local pickup avoids shipping and packaging costs."\n${RULES}\n${SELLING(s)}` },
-      { role: 'user', content: `Item details: ${JSON.stringify(itemContext(item, s))}` }
+      { role: 'developer', content: RESEARCH_INSTRUCTIONS(s, today, searches) },
+      { role: 'user', content: user }
     ],
     text: { format: { type: 'json_schema', name: 'valuation', strict: true, schema: VAL_SCHEMA } }
   };
 }
 
-export function buildListingRequest(env, item, s) {
+export function buildListingRequest(env, item, s, platform, price, members = null) {
   const val = item.ai_val ? JSON.parse(item.ai_val) : null;
-  const id = item.ai_id ? JSON.parse(item.ai_id) : null;
-  const platform = (val && val.recommended_platform) || (id && id.suggested_platform) || 'Facebook Marketplace';
-  const price = item.ask_price || (val && val.list_price) || (id && id.prelim_high) || null;
+  const local = /facebook|craigslist|offerup/i.test(platform);
+  const context = Array.isArray(members)
+    ? { lot_name: item.user_title, owner_notes: item.user_notes, items_in_lot: members.map(memberContext), valuation: val && { explanation: val.explanation }, asking_price: price }
+    : { ...itemContext(item), valuation: val && { explanation: val.explanation, caveats: val.caveats }, asking_price: price };
   return {
     model: env.MODEL_WRITER,
     background: true,
@@ -218,8 +260,9 @@ export function buildListingRequest(env, item, s) {
     reasoning: { effort: 'low' },
     max_output_tokens: 3000,
     input: [
-      { role: 'developer', content: `You write ready-to-paste marketplace listings for a private seller decluttering at home.\nWrite for the target platform: ${platform}.\n- Facebook Marketplace / Craigslist / OfferUp: friendly, straightforward local-selling language, mention local pickup in ${s.city || 'the area'}, short paragraphs, no hype.\n- eBay: accurate, searchable title (brand, model, model number, key specs, max 80 characters), clear item specifics in the description.\n- Clothing platforms: brand, size, material, measurements if known.\nInclude condition, confirmed specifications only, included accessories, and known defects or missing parts. If works is "unknown", state "Untested / sold as-is". If works is "no", state "Not working / for parts or repair". Never claim it works unless works is "yes".\nDo not invent details. Keep the description concise. Do not include the price in the description unless natural for the platform. keywords: 5-10 search keywords. category: marketplace category if identifiable, else null.` },
-      { role: 'user', content: `Item: ${JSON.stringify({ ...itemContext(item, s), valuation: val, asking_price: price })}` }
+      { role: 'developer', content: `You write ready-to-paste marketplace listings for a private seller decluttering at home.\nTarget platform: ${platform}.\n${local ? `- LOCAL PICKUP ONLY in ${s.city || 'the area'}; never offer shipping. Friendly, straightforward local-selling language, short paragraphs, no hype.` : ''}\n- eBay: accurate, searchable title (brand, model, model number, key specs; max 80 characters); clear item specifics in the description. ${s.freeShipping ? 'Free shipping is offered.' : 'Buyer pays shipping (calculated at checkout).'}
+- Vinted / Mercari / Poshmark: buyer pays shipping via the platform label.\n- Vinted / Poshmark / Mercari: brand, size, material, measurements if known; concise.\n${Array.isArray(members) ? '- This is a LOT: the title says "Lot of N ..." and the description lists each item with its condition.\n' : ''}Include condition, confirmed specifications only, included accessories, and known defects or missing parts. If works is "unknown", state "Untested / sold as-is". If works is "no", state "Not working / for parts or repair". Never claim it works unless works is "yes". If identification is uncertain, avoid specific model claims.\nDo not invent details. Keep the description concise. Do not put the price in the description unless natural for the platform. keywords: 5-10 search keywords. category: that marketplace's category if identifiable, else null.` },
+      { role: 'user', content: `Listing details: ${JSON.stringify(context)}` }
     ],
     text: { format: { type: 'json_schema', name: 'listing', strict: true, schema: LISTING_SCHEMA } }
   };
