@@ -174,3 +174,29 @@ main:has(.bulkbar) { padding-bottom: 120px; }
   @page { margin: 12mm; }
 }
 nav#tabs[hidden] { display: none; }
+
+/* ---- 2.1 ---- */
+.grid4 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
+.grid4 button { flex-direction: column; min-height: 88px; font-size: 17px; font-weight: 800; letter-spacing: .3px; }
+.grid4 .ic { font-size: 30px; }
+.grid4 .on { outline: 3px solid currentColor; outline-offset: -3px; }
+.d-donate { background: var(--yellowbg); color: var(--yellow); border-color: transparent; }
+.summary { margin: 10px 0 0; display: flex; flex-direction: column; gap: 4px; }
+.sumline { font-size: 17px; }
+.scanlinks { margin: 8px 0; }
+.scanlinks .btn, .scanlinks button { min-height: 50px; }
+.prow { display: flex; justify-content: space-between; align-items: center; min-height: 44px; padding: 4px 0; text-decoration: none; color: inherit; border-bottom: 1px solid var(--line); }
+.plist .prow:last-child { border-bottom: 0; }
+.bigstat { text-align: center; margin: 14px 0; font-size: 18px; }
+.bigstat > b { display: block; font-size: 48px; line-height: 1.1; }
+.bigmoney { font-size: 28px; font-weight: 800; margin: 6px 0; }
+.deletebtn { margin-top: 18px; color: var(--red); border-color: var(--red); background: transparent; }
+.dangerbtn { background: var(--red); color: #fff; border-color: var(--red); }
+details.danger summary { color: var(--red); }
+.steps { margin: 6px 0 10px 20px; padding: 0; } .steps li { margin: 6px 0; }
+.disclaimer { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+.shutwrap { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.shutlabel { color: #fff; font-size: 13px; font-weight: 700; }
+.camsell { width: 84px; min-height: 64px; background: #222; color: #fff; border: 2px solid #555; font-size: 15px; }
+.camsell.on { background: #17803d; border-color: #4cc274; }
+.camsame:disabled, .camsell:disabled { opacity: .4; }
