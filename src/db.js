@@ -2,7 +2,7 @@
 // The schema is created/upgraded automatically on first request, so there is
 // no separate "run migrations" step for the owner to perform.
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const MIGRATIONS = {
   1: [
@@ -102,6 +102,42 @@ async function columnsOf(env, table) {
   return new Set(results.map((c) => c.name));
 }
 
+// Version 3 (JunkSort 2.1): per-photo export records, item export folder, donation
+// details, manual original price. Additive only; status values are unchanged, so
+// 2.0.1 keeps working on a v3 database (rollback-safe).
+const V3_COLUMNS = [
+  ['photos', 'exported_at', 'INTEGER'],
+  ['photos', 'export_name', 'TEXT'],
+  ['photos', 'export_hash', 'TEXT'],
+  ['items', 'export_folder', 'TEXT'],
+  ['items', 'donated_on', 'TEXT'],
+  ['items', 'charity', 'TEXT'],
+  ['items', 'original_price', 'REAL']
+];
+
+async function addColumns(env, list) {
+  for (const [table, col, def] of list) {
+    if ((await columnsOf(env, table)).has(col)) continue;
+    try {
+      await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run();
+    } catch (e) {
+      if (!/duplicate column/i.test(String(e && e.message))) throw e; // a parallel instance added it first
+    }
+  }
+  for (const [table, col] of list) {
+    if (!(await columnsOf(env, table)).has(col)) throw new Error(`Upgrade incomplete: ${table}.${col} missing`);
+  }
+}
+
+async function migrateV3(env) {
+  await addColumns(env, V3_COLUMNS);
+  await env.DB.batch([
+    env.DB.prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES ('inventory_gen', '1')`),
+    env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('needs_summary_refresh', '1')`),
+    env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')`)
+  ]);
+}
+
 async function migrateV2(env) {
   for (const [table, col, def] of V2_COLUMNS) {
     if ((await columnsOf(env, table)).has(col)) continue;
@@ -142,6 +178,7 @@ async function runMigrations(env) {
   while (current < SCHEMA_VERSION) {
     const next = current + 1;
     if (next === 2) { await migrateV2(env); current = 2; continue; }
+    if (next === 3) { await migrateV3(env); current = 3; continue; }
     const stmts = MIGRATIONS[next].map((s) => env.DB.prepare(s));
     stmts.push(env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).bind(String(next)));
     await env.DB.batch(stmts);

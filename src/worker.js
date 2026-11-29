@@ -1,13 +1,14 @@
 // JunkSort backend: one Cloudflare Worker serving the phone app and its API.
 import { ensureSchema, getSettings, saveSettings, getMeta, setMeta, parseJSON, SCHEMA_VERSION } from './db.js';
 import { login, checkToken, checkPhotoSig } from './auth.js';
-import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState, bundleMembers, allListings, mainOption } from './jobs.js';
+import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState, bundleMembers, allListings, mainOption, cancelResale } from './jobs.js';
 import { MARKETS, marketKey } from './markets.js';
 
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 const LIST_COLS = `id, num, status, research_state, research_error, needs_info, created_at, updated_at, listed_at,
   sold_price, sold_expenses, location, is_test, condition, ask_price, user_title, summary, edit_rev, ai_val_rev, trash_kind,
-  kind, bundle_id, archived_at, done_at, chosen_platform, listed_on`;
+  kind, bundle_id, archived_at, done_at, chosen_platform, listed_on, original_price, donated_on, charity, export_folder`;
+const HOLD_MS = 10 * 60000; // batch camera: identify waits until the item is finished (or 10 min after its last photo)
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
@@ -44,7 +45,10 @@ function listEntry(it) {
     research_state: it.research_state, research_error: it.research_error,
     created_at: it.created_at, updated_at: it.updated_at, listed_at: it.listed_at,
     sold_price: it.sold_price, sold_expenses: it.sold_expenses, trash_kind: it.trash_kind,
-    location: it.location, is_test: !!it.is_test, condition: it.condition, ask_price: it.ask_price
+    location: it.location, is_test: !!it.is_test, condition: it.condition, ask_price: it.ask_price,
+    has_function: s.has_function !== false, retail_low: s.retail_low ?? null, retail_high: s.retail_high ?? null,
+    original_price: it.original_price ?? null, unexported: s.unexported || 0,
+    donated_on: it.donated_on || null, charity: it.charity || null, export_folder: it.export_folder || null
   };
 }
 
@@ -105,7 +109,10 @@ async function fullItem(env, itemId) {
 async function state(env, since) {
   const now = Date.now();
   const s = await getSettings(env);
-  const out = { now, settings: s, budget: await budgetStatus(env, s), ai_ready: !!env.OPENAI_API_KEY, schema_version: SCHEMA_VERSION };
+  const out = {
+    now, settings: s, budget: await budgetStatus(env, s), ai_ready: !!env.OPENAI_API_KEY, schema_version: SCHEMA_VERSION,
+    gen: parseInt((await getMeta(env, 'inventory_gen')) || '1', 10), reset_state: (await getMeta(env, 'reset_state')) || ''
+  };
   if (since) {
     const { results } = await env.DB.prepare(`SELECT ${LIST_COLS} FROM items WHERE updated_at>=?`).bind(since).all();
     const { results: del } = await env.DB.prepare(`SELECT id FROM deleted WHERE at>=?`).bind(since).all();
@@ -141,6 +148,17 @@ async function uploadPhoto(env, ctx, request, itemId, photoId, url, origin) {
   let item = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
   if (existingPhoto && item) return json({ ok: true, duplicate: true, item: await fullItem(env, itemId) });
   if (!item && !create) return err('Item not found', 404);
+  let expectGen = null;
+  if (!item && create && !restore) {
+    // Never recreate a deleted item, never accept photos taken before an inventory reset,
+    // and never create items while a reset is still running.
+    if (await getMeta(env, 'reset_state')) return err('Inventory reset in progress. Try again in a moment.', 409);
+    const gen = parseInt((await getMeta(env, 'inventory_gen')) || '1', 10);
+    const sentGen = url.searchParams.get('gen');
+    if ((sentGen != null && parseInt(sentGen, 10) !== gen) || (sentGen == null && gen > 1)) return err('This photo was taken before the inventory was reset.', 410);
+    expectGen = gen;
+    if (await env.DB.prepare(`SELECT id FROM deleted WHERE id=?`).bind(itemId).first()) return err('This item was deleted.', 410);
+  }
 
   const used = await env.DB.prepare(`SELECT COALESCE(SUM(bytes),0) AS b FROM photos`).first();
   const limit = Number(env.STORAGE_LIMIT_GB || 8) * 1024 ** 3;
@@ -158,33 +176,74 @@ async function uploadPhoto(env, ctx, request, itemId, photoId, url, origin) {
     const s = await getSettings(env);
     for (let tries = 0; tries < 3 && !item; tries++) {
       try {
-        await env.DB.prepare(
-          `INSERT INTO items (id, num, created_at, updated_at, status, research_state, is_test)
-           SELECT ?, COALESCE(MAX(num),0)+1, ?, ?, 'new', 'queued', ? FROM items`
-        ).bind(itemId, now, now, s.testMode ? 1 : 0).run();
+        const sell = url.searchParams.get('sell') === '1';
+        // The checks above are repeated INSIDE this single statement, so a reset or delete that
+        // started while the photo was being stored can't be undone by this upload.
+        const r = await env.DB.prepare(
+          `INSERT INTO items (id, num, created_at, updated_at, status, research_state, is_test, decided_at)
+           SELECT ?, (SELECT COALESCE(MAX(num),0)+1 FROM items), ?, ?, ?, 'queued', ?, ?
+           WHERE COALESCE((SELECT value FROM meta WHERE key='reset_state'), '') = ''
+             AND (? IS NULL OR CAST(COALESCE((SELECT value FROM meta WHERE key='inventory_gen'), '1') AS INTEGER) = ?)
+             AND NOT EXISTS (SELECT 1 FROM deleted WHERE id=?)`
+        ).bind(itemId, now, now, sell ? 'ready' : 'new', s.testMode ? 1 : 0, sell ? now : null, expectGen, expectGen, itemId).run();
+        if (!r.meta || r.meta.changes !== 1) {
+          item = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
+          if (!item) {
+            await env.PHOTOS.delete(key); // don't leave the stored photo behind
+            return (await getMeta(env, 'reset_state'))
+              ? err('Inventory reset in progress. Try again in a moment.', 409)
+              : err('This photo was taken before the inventory was reset, or the item was deleted.', 410);
+          }
+          break; // created by a parallel upload of the same item
+        }
         created = true;
       } catch (e) { /* number collision: retry */ }
       item = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
     }
-    if (!item) return err('Could not create item', 500);
+    if (!item) { await env.PHOTOS.delete(key); return err('Could not create item', 500); }
   }
   const posParam = url.searchParams.get('pos');
   const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(pos),-1) AS p FROM photos WHERE item_id=?`).bind(itemId).first();
   const pos = posParam != null ? parseInt(posParam, 10) || 0 : maxPos.p + 1;
-  await env.DB.prepare(`INSERT OR IGNORE INTO photos (id, item_id, pos, r2_key, bytes, created_at) VALUES (?,?,?,?,?,?)`)
-    .bind(photoId, itemId, pos, key, body.byteLength, now).run();
-
-  if (!restore && !forListing && item.kind !== 'bundle') {
-    if (created) {
-      // Batch camera: wait a few seconds so extra "same item" shots are included in one identification.
-      await enqueue(env, item, 'identify', { delayMs: url.searchParams.get('batch') === '1' ? 12000 : 0 });
-    } else {
-      // New identification photos: older identification and prices are now outdated.
-      await env.DB.prepare(`UPDATE items SET id_rev=id_rev+1, edit_rev=edit_rev+1 WHERE id=?`).bind(itemId).run();
-      item = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
-      await enqueue(env, item, 'identify', { delayMs: 8000 }); // short delay batches several photos
+  // Only attach the photo if the item still exists at this moment (it may have been deleted
+  // or reset while the photo was being stored).
+  const ins = await env.DB.prepare(
+    `INSERT OR IGNORE INTO photos (id, item_id, pos, r2_key, bytes, created_at)
+     SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM items WHERE id=?)`
+  ).bind(photoId, itemId, pos, key, body.byteLength, now, itemId).run();
+  if (!ins.meta || ins.meta.changes !== 1) {
+    if (!(await env.DB.prepare(`SELECT id FROM photos WHERE id=?`).bind(photoId).first())) {
+      await env.PHOTOS.delete(key);
+      return err('Item not found', 404);
     }
-    ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
+  }
+
+  const batch = url.searchParams.get('batch') === '1';
+  if (!restore && !forListing && item.kind !== 'bundle') {
+    let kick = true;
+    if (created) {
+      // Batch camera: hold identification until the item is finished (release), with a
+      // 10-minute safety timeout. Other routes identify straight away.
+      await enqueue(env, item, 'identify', { delayMs: batch ? HOLD_MS : 0 });
+      if (item.status === 'ready') await enqueue(env, item, 'listing'); // Sell chosen up front: listing waits for identify + research
+      kick = !batch;
+    } else {
+      const held = await env.DB.prepare(`SELECT id FROM jobs WHERE item_id=? AND kind='identify' AND state='queued' AND next_check_at>?`).bind(itemId, now).first();
+      if (held) {
+        // Another photo of the item still being photographed: it joins the same identification.
+        await env.DB.prepare(`UPDATE items SET id_rev=id_rev+1 WHERE id=?`).bind(itemId).run();
+        await env.DB.prepare(`UPDATE jobs SET id_rev=id_rev+1, next_check_at=? WHERE id=?`).bind(now + HOLD_MS, held.id).run();
+        kick = false;
+      } else if (item.needs_info) {
+        // The AI asked for more photos: re-identify (short delay batches several photos).
+        await env.DB.prepare(`UPDATE items SET id_rev=id_rev+1, edit_rev=edit_rev+1 WHERE id=?`).bind(itemId).run();
+        item = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
+        await enqueue(env, item, 'identify', { delayMs: 8000 });
+      } else {
+        kick = false; // a listing / extra photo: no paid AI request
+      }
+    }
+    if (kick) ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
   }
   await updateSummary(env, itemId);
   return json({ ok: true, created, item: await fullItem(env, itemId) });
@@ -215,6 +274,7 @@ async function patchItem(env, ctx, itemId, body, origin) {
   }
   if ('works' in body && ['yes', 'no', 'unknown'].includes(body.works) && changed('works', body.works)) { set('works', body.works); meaningful = true; }
   if ('location' in body) set('location', str(body.location, 120));
+  if ('original_price' in body) set('original_price', numv(body.original_price));
   if ('ask_price' in body) set('ask_price', numv(body.ask_price));
   if ('sold_price' in body) set('sold_price', numv(body.sold_price));
   if ('sold_expenses' in body) set('sold_expenses', numv(body.sold_expenses));
@@ -278,7 +338,13 @@ async function patchItem(env, ctx, itemId, body, origin) {
   else if (status === 'trash' && 'status' in body && body.status === 'trash' && it.status !== 'trash') set('trash_kind', ['trash', 'donate'].includes(body.trash_kind) ? body.trash_kind : (it.trash_kind || null));
   // Physically done (donated/disposed/put away) and archiving: nothing is ever deleted.
   if ('done' in body) {
-    if (body.done) { set('done_at', now); set('archived_at', now); } else { set('done_at', null); set('archived_at', null); }
+    if (body.done) {
+      set('done_at', now); set('archived_at', now);
+      if (status === 'trash' && (it.trash_kind === 'donate' || body.trash_kind === 'donate')) {
+        set('donated_on', /^\d{4}-\d{2}-\d{2}$/.test(body.donated_on || '') ? body.donated_on : new Date(now - 5 * 3600000).toISOString().slice(0, 10));
+        if ('charity' in body) set('charity', str(body.charity, 120));
+      }
+    } else { set('done_at', null); set('archived_at', null); set('donated_on', null); }
   }
   if ('archived' in body && !('done' in body)) set('archived_at', body.archived ? now : null);
   if (meaningful) set('edit_rev', it.edit_rev + 1);
@@ -294,6 +360,11 @@ async function patchItem(env, ctx, itemId, body, origin) {
   }
   await env.DB.batch(stmts);
   if ('chosen_platform' in body) await updateSummary(env, itemId);
+  // Keep / Donate / Trash: stop queued resale research and listing writing (identification still runs).
+  if (status !== it.status && ['keep', 'trash'].includes(status)) await cancelResale(env, itemId);
+  if (status !== it.status && status === 'new' && ['ready'].includes(it.status)) {
+    await env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE item_id=? AND kind='listing' AND state IN ('queued','blocked')`).bind(now, itemId).run();
+  }
   if (wantListing) {
     const fresh = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
     await enqueue(env, fresh, 'listing');
@@ -327,9 +398,11 @@ async function createBundle(env, ctx, body, origin) {
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO items (id, num, created_at, updated_at, status, research_state, is_test, kind, user_title)
-       SELECT ?, COALESCE(MAX(num),0)+1, ?, ?, 'new', 'none', ?, 'bundle', ? FROM items`
+       SELECT ?, (SELECT COALESCE(MAX(num),0)+1 FROM items), ?, ?, 'new', 'none', ?, 'bundle', ?
+       WHERE COALESCE((SELECT value FROM meta WHERE key='reset_state'), '') = ''`
     ).bind(id, now, now, results.some((m) => m.is_test) ? 1 : 0, title),
-    env.DB.prepare(`UPDATE items SET bundle_id=?, updated_at=? WHERE id IN (${ids.map(() => '?').join(',')}) AND ${LOTTABLE}`).bind(id, now, ...ids)
+    env.DB.prepare(`UPDATE items SET bundle_id=?, updated_at=? WHERE id IN (${ids.map(() => '?').join(',')}) AND ${LOTTABLE}
+       AND EXISTS (SELECT 1 FROM items WHERE id=? AND kind='bundle')`).bind(id, now, ...ids, id)
   ]);
   if ((await memberCount(env, id)) !== ids.length) {
     await env.DB.batch([
@@ -414,24 +487,142 @@ async function tidyLots(env) {
   for (const r of results) await dissolveBundle(env, r.id, { force: true });
 }
 
-async function bulk(env, body) {
-  const ids = Array.isArray(body.ids) ? body.ids.slice(0, 200) : [];
+async function bulk(env, ctx, body, origin) {
+  const ids = Array.isArray(body.ids) ? body.ids.slice(0, 100) : [];
   const now = Date.now();
   let changed = 0, skipped = 0;
   for (const id of ids) {
-    const it = await env.DB.prepare(`SELECT id, status, bundle_id FROM items WHERE id=?`).bind(id).first();
+    const it = await env.DB.prepare(`SELECT id, status, bundle_id, trash_kind, kind FROM items WHERE id=?`).bind(id).first();
     if (!it) { skipped++; continue; }
+    if (body.action === 'decide') {
+      // Same rules as tapping the button on each item (lots decide for their items).
+      if (it.bundle_id || ['sold', 'listed'].includes(it.status)) { skipped++; continue; }
+      const r = await patchItem(env, ctx, id, { status: body.status, trash_kind: body.trash_kind }, origin);
+      r.status === 200 ? changed++ : skipped++;
+      continue;
+    }
+    if (body.action === 'delete') {
+      const r = await deleteItem(env, id);
+      r.status === 200 ? changed++ : skipped++;
+      continue;
+    }
+    if (body.action === 'done') {
+      if (it.bundle_id || it.status !== 'trash') { skipped++; continue; }
+      const r = await patchItem(env, ctx, id, { done: true, donated_on: body.donated_on, charity: body.charity }, origin);
+      r.status === 200 ? changed++ : skipped++;
+      continue;
+    }
     let q = null;
     if (body.action === 'archive') q = env.DB.prepare(`UPDATE items SET archived_at=?, updated_at=? WHERE id=?`).bind(now, now, id);
-    else if (body.action === 'restore') q = env.DB.prepare(`UPDATE items SET archived_at=NULL, done_at=NULL, updated_at=? WHERE id=? AND status!='sold'`).bind(now, id);
-    else if (body.action === 'done') {
-      if (it.bundle_id || !['trash', 'keep'].includes(it.status)) { skipped++; continue; }
-      q = env.DB.prepare(`UPDATE items SET done_at=?, archived_at=?, updated_at=? WHERE id=?`).bind(now, now, now, id);
-    } else return err('Unknown action');
+    else if (body.action === 'restore') q = env.DB.prepare(`UPDATE items SET archived_at=NULL, done_at=NULL, donated_on=NULL, updated_at=? WHERE id=? AND status!='sold'`).bind(now, id);
+    else return err('Unknown action');
     const r = await q.run();
     r.meta && r.meta.changes ? changed++ : skipped++;
   }
+  if (body.action === 'delete') await tidyLots(env);
   return json({ ok: true, changed, skipped });
+}
+
+// ----- inventory reset (resumable, in small steps) -----
+// start: bumps the inventory generation (so photos queued on a phone before the reset are
+// refused), marks a reset as running (no new items meanwhile) and cancels waiting AI jobs.
+// step: deletes up to 60 items with their photos; repeat until nothing is left.
+// AI jobs already sent to OpenAI finish normally and their cost is still recorded;
+// job rows (the spending history), settings and the budget are never touched.
+async function resetStart(env) {
+  if (!(await getMeta(env, 'reset_state'))) {
+    const gen = parseInt((await getMeta(env, 'inventory_gen')) || '1', 10) + 1;
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('inventory_gen', ?)`).bind(String(gen)),
+      env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('reset_state', 'running')`),
+      env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE state IN ('queued','blocked')`).bind(Date.now())
+    ]);
+  }
+  return resetStep(env);
+}
+
+async function resetStep(env) {
+  if (!(await getMeta(env, 'reset_state'))) return json({ ok: true, remaining: 0, done: true });
+  const now = Date.now();
+  await env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE state IN ('queued','blocked')`).bind(now).run();
+  const { results } = await env.DB.prepare(`SELECT id FROM items LIMIT 60`).all();
+  if (results.length) {
+    const ids = results.map((r) => r.id);
+    const qs = ids.map(() => '?').join(',');
+    const { results: ph } = await env.DB.prepare(`SELECT r2_key FROM photos WHERE item_id IN (${qs})`).bind(...ids).all();
+    for (let i = 0; i < ph.length; i += 500) await env.PHOTOS.delete(ph.slice(i, i + 500).map((p) => p.r2_key));
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM photos WHERE item_id IN (${qs})`).bind(...ids),
+      env.DB.prepare(`DELETE FROM items WHERE id IN (${qs})`).bind(...ids),
+      ...ids.map((id) => env.DB.prepare(`INSERT OR REPLACE INTO deleted (id, at) VALUES (?, ?)`).bind(id, now))
+    ]);
+  }
+  const left = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM items`).first()).n;
+  if (!left) {
+    // Leftover photo records without an item (should not exist) are cleaned too.
+    const { results: orphans } = await env.DB.prepare(`SELECT r2_key FROM photos LIMIT 500`).all();
+    if (orphans.length) { await env.PHOTOS.delete(orphans.map((p) => p.r2_key)); await env.DB.prepare(`DELETE FROM photos`).run(); }
+    await setMeta(env, 'reset_state', '');
+    await setMeta(env, 'needs_summary_refresh', '');
+    await refreshBudget(env);
+  }
+  return json({ ok: true, remaining: left, done: !left });
+}
+
+// ----- photo export records (tracked per photo ID, never by file name) -----
+async function exportPlan(env, body) {
+  const mode = body.mode === 'items' ? 'items' : 'new';
+  let items;
+  if (mode === 'new') {
+    // Default: photos never exported yet, of items being sold (identified ones only, so the
+    // folder gets a real name). Lots include their items' photos in the lot's folder.
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM items WHERE status IN ('ready','listed') AND bundle_id IS NULL AND archived_at IS NULL ORDER BY num`).all();
+    items = results;
+  } else {
+    const ids = Array.isArray(body.ids) ? body.ids.slice(0, 200) : [];
+    if (!ids.length) return json({ items: [], waiting: 0 });
+    const { results } = await env.DB.prepare(`SELECT * FROM items WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY num`).bind(...ids).all();
+    items = results;
+  }
+  const out = [];
+  let waiting = 0;
+  for (const it of items) {
+    const sum = parseJSON(it.summary, {}) || {};
+    const named = it.user_title || sum.title;
+    if (mode === 'new' && it.kind !== 'bundle' && !it.ai_id && !it.user_title) { waiting++; continue; }
+    const ids = [it.id];
+    if (it.kind === 'bundle') for (const m of await bundleMembers(env, it.id)) ids.push(m.id);
+    const { results: ph } = await env.DB.prepare(
+      `SELECT p.id, p.item_id, p.pos, p.exported_at, p.export_name, p.export_hash, i.num AS item_num FROM photos p JOIN items i ON i.id=p.item_id
+       WHERE p.item_id IN (${ids.map(() => '?').join(',')}) ORDER BY CASE WHEN p.item_id=? THEN 0 ELSE 1 END, i.num, p.pos, p.created_at`).bind(...ids, it.id).all();
+    const photos = mode === 'new' ? ph.filter((p) => !p.exported_at) : ph;
+    if (!photos.length) continue;
+    out.push({ id: it.id, num: it.num, title: named || 'Item', folder: it.export_folder || null, photos, all_count: ph.length });
+  }
+  return json({ items: out, waiting });
+}
+
+async function markExported(env, body) {
+  const now = Date.now();
+  const stmts = [];
+  for (const p of (Array.isArray(body.photos) ? body.photos.slice(0, 200) : [])) {
+    if (!p || !p.id) continue;
+    stmts.push(env.DB.prepare(`UPDATE photos SET exported_at=?, export_name=COALESCE(?, export_name), export_hash=COALESCE(?, export_hash) WHERE id=?`)
+      .bind(now, p.name ? String(p.name).slice(0, 200) : null, p.hash ? String(p.hash).slice(0, 80) : null, p.id));
+  }
+  const folders = body.folders && typeof body.folders === 'object' ? body.folders : {};
+  for (const [itemId, folder] of Object.entries(folders)) {
+    // The folder name is fixed at the first export so renaming later never splits an item's photos.
+    stmts.push(env.DB.prepare(`UPDATE items SET export_folder=COALESCE(export_folder, ?) WHERE id=?`).bind(String(folder).slice(0, 80), itemId));
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+  const touched = new Set(Object.keys(folders));
+  for (const p of body.photos || []) if (p && p.item_id) touched.add(p.item_id);
+  for (const id of touched) await updateSummary(env, id);
+  // Lots: refresh the lot's own count too.
+  for (const id of touched) { const r = await env.DB.prepare(`SELECT bundle_id FROM items WHERE id=?`).bind(id).first(); if (r && r.bundle_id) await updateSummary(env, r.bundle_id); }
+  return json({ ok: true, marked: stmts.length });
 }
 
 async function deleteItem(env, itemId) {
@@ -459,7 +650,8 @@ async function deleteItem(env, itemId) {
 const ITEM_COLS = ['id', 'num', 'created_at', 'updated_at', 'status', 'research_state', 'research_error', 'needs_info', 'condition', 'works',
   'user_title', 'user_notes', 'location', 'ai_id', 'ai_id_at', 'ai_val', 'ai_val_at', 'ai_val_rev', 'edit_rev', 'listing', 'listing_at',
   'ask_price', 'trash_kind', 'decided_at', 'listed_at', 'sold_at', 'sold_price', 'sold_expenses', 'cost_total', 'is_test',
-  'id_rev', 'ai_id_rev', 'listing_rev', 'kind', 'bundle_id', 'archived_at', 'done_at', 'chosen_platform', 'listings', 'listed_on'];
+  'id_rev', 'ai_id_rev', 'listing_rev', 'kind', 'bundle_id', 'archived_at', 'done_at', 'chosen_platform', 'listings', 'listed_on',
+  'export_folder', 'donated_on', 'charity', 'original_price'];
 
 // Import is safe to repeat: an item is only replaced if the backup copy is at least as new.
 async function importBackup(env, body) {
@@ -552,18 +744,32 @@ async function api(request, env, ctx, url) {
     return json({ ok: true, settings: s });
   }
   if (path === '/api/export' && method === 'GET') return exportPage(env, Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10)));
-  if (path === '/api/import' && method === 'POST') return importBackup(env, await request.json().catch(() => null));
+  if (path === '/api/import' && method === 'POST') {
+    if (await getMeta(env, 'reset_state')) return err('Finish the inventory reset first.', 409);
+    return importBackup(env, await request.json().catch(() => null));
+  }
   if (path === '/api/test-items' && method === 'DELETE') {
     const { results } = await env.DB.prepare(`SELECT id FROM items WHERE is_test=1 LIMIT 100`).all();
     for (const r of results) await deleteItem(env, r.id);
     return json({ ok: true, deleted: results.length });
   }
 
-  if (path === '/api/bundles' && method === 'POST') return createBundle(env, ctx, await request.json().catch(() => ({})), origin);
+  if (path === '/api/bundles' && method === 'POST') {
+    if (await getMeta(env, 'reset_state')) return err('Inventory reset in progress.', 409);
+    return createBundle(env, ctx, await request.json().catch(() => ({})), origin);
+  }
   m = path.match(/^\/api\/bundles\/([A-Za-z0-9-]+)$/);
   if (m && method === 'PATCH') return editBundle(env, m[1], await request.json().catch(() => ({})));
   if (m && method === 'DELETE') return dissolveBundle(env, m[1]);
-  if (path === '/api/bulk' && method === 'POST') return bulk(env, await request.json().catch(() => ({})));
+  if (path === '/api/bulk' && method === 'POST') return bulk(env, ctx, await request.json().catch(() => ({})), origin);
+  if (path === '/api/reset/start' && method === 'POST') {
+    const body = await request.json().catch(() => ({}));
+    if (body.confirm !== 'RESET') return err('Type RESET to confirm.', 400);
+    return resetStart(env);
+  }
+  if (path === '/api/reset/step' && method === 'POST') return resetStep(env);
+  if (path === '/api/export/plan' && method === 'POST') return exportPlan(env, await request.json().catch(() => ({})));
+  if (path === '/api/export/done' && method === 'POST') return markExported(env, await request.json().catch(() => ({})));
 
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/photos\/([A-Za-z0-9-]+)$/);
   if (m && method === 'PUT') return uploadPhoto(env, ctx, request, m[1], m[2], url, origin);
@@ -602,6 +808,25 @@ async function api(request, env, ctx, url) {
     if (kind !== 'listing') await setResearchState(env, it.id);
     ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
     return json({ ok: true, item: await fullItem(env, it.id) });
+  }
+
+  m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/(release|intent)$/);
+  if (m && method === 'POST') {
+    const it = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(m[1]).first();
+    if (!it) return err('Item not found', 404);
+    if (m[2] === 'release') {
+      // Item finished in the batch camera: identify now with all its photos.
+      await env.DB.prepare(`UPDATE jobs SET next_check_at=0, updated_at=? WHERE item_id=? AND kind='identify' AND state='queued'`).bind(Date.now(), it.id).run();
+      ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
+      return json({ ok: true });
+    }
+    // Sell toggle from the camera: only switches between undecided and Sell; never overrides
+    // a different decision made since, or a listed/sold item.
+    const body = await request.json().catch(() => ({}));
+    if (!['new', 'ready'].includes(it.status) || it.bundle_id || (parseJSON(it.listed_on, []) || []).length) return json({ ok: true, ignored: true });
+    const want = body.sell ? 'ready' : 'new';
+    if (want !== it.status) return patchItem(env, ctx, it.id, { status: want }, origin);
+    return json({ ok: true });
   }
 
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/photo-order$/);
