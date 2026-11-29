@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.1.1';
+const APP_VERSION = '2.1.2';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -62,7 +62,11 @@ function inFilter(it, f) {
 }
 let donYear = ''; // year filter for Donated
 const MARKET_HOME = { ebay: 'https://www.ebay.com/mys/active', facebook: 'https://www.facebook.com/marketplace/you/selling', vinted: 'https://www.vinted.com/member/items', mercari: 'https://www.mercari.com/mypage/listings/', poshmark: 'https://poshmark.com/closet', craigslist: 'https://accounts.craigslist.org/login/home', offerup: 'https://offerup.com/' };
-const CONDITIONS = ['New', 'Like new', 'Good', 'Fair', 'Poor', 'Untested', 'For parts'];
+const SEALED = 'New — factory sealed';
+const CONDITIONS = [SEALED, 'New — open box', 'Like new', 'Good', 'Fair', 'Poor', 'For parts'];
+const ACTIVE_JOB = ['queued', 'submitted', 'finishing', 'blocked'];
+// "Update price & listing" is running (research, then the listings that depend on it).
+const updatingNow = (it) => ['queued', 'running'].includes(it.research_state) || (it.jobs || []).some((j) => ['research', 'listing'].includes(j.kind) && ['queued', 'submitted', 'finishing'].includes(j.state));
 const MARKET_URLS = [
   [/facebook/i, 'https://www.facebook.com/marketplace/create/item'],
   [/ebay/i, 'https://www.ebay.com/sl/sell'],
@@ -323,9 +327,11 @@ $('#camInput').addEventListener('change', (e) => handleFiles([...e.target.files]
 $('#galInput').addEventListener('change', (e) => handleFiles([...e.target.files]));
 
 // ---------------- helpers ----------------
-function toast(msg, ms = 2600) {
+function toast(msg, ms = 2600, retry) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
-  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), ms);
+  t.classList.toggle('err', !!retry);
+  if (retry) { const b = document.createElement('button'); b.className = 'toastbtn'; b.textContent = 'Retry'; b.onclick = (e) => { e.stopPropagation(); t.hidden = true; retry(); }; t.appendChild(b); }
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), retry ? Math.max(ms, 8000) : ms);
 }
 function sheet(html) {
   const s = $('#sheet');
@@ -381,19 +387,93 @@ function setTab(tab) {
   document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
 }
 
+// Redrawing the same screen (after a save or a background update) never moves it: the scroll
+// position and which sections are open or closed are put back exactly. Only switching screens
+// (a tap on a link or tab) starts at the top.
+let lastRoute = null;
+function viewState() {
+  const open = new Set(), closed = new Set();
+  view.querySelectorAll('details[data-k]').forEach((d) => (d.open ? open : closed).add(d.dataset.k));
+  return { y: window.scrollY, open, closed };
+}
+function restoreView(st) {
+  if (st) {
+    view.querySelectorAll('details[data-k]').forEach((d) => {
+      if (st.open.has(d.dataset.k)) d.open = true; else if (st.closed.has(d.dataset.k)) d.open = false;
+    });
+    // Keep the page tall enough to return to the same spot while images load.
+    view.style.minHeight = (st.y + window.innerHeight) + 'px';
+    window.scrollTo(0, st.y);
+    clearTimeout(restoreView._t); restoreView._t = setTimeout(() => { view.style.minHeight = ''; }, 1500);
+  }
+  markBusyButtons();
+}
 function render() {
   if (!token) return renderLogin();
   $('#tabs').hidden = false;
   const h = location.hash || '#/scan';
+  const st = h === lastRoute ? viewState() : null;
+  lastRoute = h;
   const m = h.match(/^#\/item\/(.+)$/);
-  if (m) return renderItem(m[1]);
-  if (h.startsWith('#/items')) return renderItems();
-  if (h.startsWith('#/print')) return renderPrint();
-  if (h.startsWith('#/progress')) return renderProgress();
-  if (h.startsWith('#/settings')) return renderSettings();
-  return renderScan();
+  let r;
+  if (m) r = renderItem(m[1]);
+  else if (h.startsWith('#/items')) r = renderItems();
+  else if (h.startsWith('#/print')) r = renderPrint();
+  else if (h.startsWith('#/progress')) r = renderProgress();
+  else if (h.startsWith('#/settings')) r = renderSettings();
+  else r = renderScan();
+  if (r && typeof r.then === 'function') return r.then(() => restoreView(st));
+  restoreView(st);
 }
-window.addEventListener('hashchange', () => { current = null; render(); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', () => { current = null; lastRoute = null; render(); window.scrollTo(0, 0); });
+
+// ---- button feedback: every press shows at once, and the same action can't be sent twice ----
+const inflight = new Set();
+const BUSY_LABEL = {
+  decide: 'Saving…', tkpick: 'Saving…', savename: 'Saving…', savenotes: 'Saving…', savelisting: 'Saving…', savesold: 'Saving…',
+  setstatus: 'Saving…', dropped: 'Saving…', listedon: 'Saving…', unlisted: 'Saving…', choosemkt: 'Switching…', archive: 'Saving…',
+  undone: 'Saving…', undosale: 'Saving…', toggletest: 'Saving…', run: 'Starting…', genlisting: 'Starting…', researchfirst: 'Starting…',
+  itemphotos: 'Saving photos…', exportgo: 'Saving photos…', exportnew: 'Saving photos…', exportyes: 'Saving…',
+  sharephotos: 'Preparing…', donego: 'Saving…', markdiscarded: 'Saving…', bulk: 'Working…', bulkdecidego: 'Working…',
+  bulkdeletego: 'Deleting…', deletego: 'Deleting…', lotfromsuggest: 'Making lot…', makelot: 'Making lot…', lotadd: 'Saving…',
+  lotremove: 'Saving…', lotsplit: 'Splitting…', mainphoto: 'Saving…', move: 'Saving…', delphoto: 'Deleting…', savesettings: 'Saving…',
+  backup: 'Preparing…', decideforce: 'Saving…'
+};
+const busyKey = (el) => [el.dataset.act, el.dataset.id || (current && current.id) || '', el.dataset.st || el.dataset.kind || el.dataset.k || el.dataset.c || el.dataset.w || el.dataset.how || ''].join('|');
+function setBusy(el, on) {
+  if (!el || el.tagName !== 'BUTTON') return;
+  if (on) {
+    if (!el.classList.contains('busy')) { el.dataset.label = el.innerHTML; const l = BUSY_LABEL[el.dataset.act]; if (l && !el.classList.contains('chip')) el.innerHTML = `<span class="spin">⏳</span> ${l}`; }
+    el.classList.add('busy'); el.setAttribute('aria-busy', 'true');
+  } else if (el.classList.contains('busy')) {
+    el.classList.remove('busy'); el.removeAttribute('aria-busy');
+    if (el.dataset.label != null) { el.innerHTML = el.dataset.label; delete el.dataset.label; }
+  }
+}
+// After a redraw, buttons for actions still in progress stay marked as busy.
+function markBusyButtons() {
+  if (!inflight.size) return;
+  document.querySelectorAll('button[data-act]').forEach((b) => { if (inflight.has(busyKey(b))) setBusy(b, true); });
+}
+
+// ---- "Update price & listing": watched until it finishes, even if you leave the item ----
+const watching = new Map(); // id -> {num, since}
+async function checkWatched() {
+  for (const [id, w] of watching) {
+    let it;
+    try { it = await api('/api/items/' + id); } catch (e) { if (/not found/i.test(e.message)) watching.delete(id); continue; }
+    if (current && current.id === id) current = it;
+    const jobs = (it.jobs || []).filter((j) => (j.updated_at || j.created_at) >= w.since - 1000 && ['research', 'listing'].includes(j.kind));
+    if (updatingNow(it)) continue;
+    watching.delete(id);
+    if (!jobs.length) continue; // nothing needed doing
+    const failed = jobs.some((j) => j.state === 'failed') || it.research_state === 'failed';
+    const blocked = jobs.some((j) => j.state === 'blocked');
+    if (blocked) toast(`⏸ ${pad(it.num)}: waiting for AI budget. Nothing was charged`, 5000);
+    else if (failed) toast(`${pad(it.num)}: the update didn't finish. Open it and tap Update again`, 6000);
+    else toast(`✓ ${pad(it.num)} ${it.title}: price & listing updated`, 5000);
+  }
+}
 
 function renderLogin() {
   $('#tabs').hidden = true;
@@ -512,7 +592,7 @@ function latestCard(it) {
 // One short line: value, where to sell, verdict. Details live further down, collapsed.
 function summaryLine(it) {
   if (it.low == null && it.high == null) return it.verdict && VERDICT[it.verdict] ? `${VERDICT[it.verdict].icon} ${VERDICT[it.verdict].label}` : '';
-  return `${it.verdict && VERDICT[it.verdict] ? VERDICT[it.verdict].icon + ' ' : ''}${range(it.low, it.high)}${it.platform ? ' · ' + esc(shortPlatform(it.platform).replace('FACEBOOK', 'Facebook').replace('EBAY', 'eBay')) : ''}${it.net != null ? ` · ~${money(it.net)} to you` : ''}`;
+  return `${it.verdict && VERDICT[it.verdict] ? VERDICT[it.verdict].icon + ' ' : ''}${range(it.low, it.high)}${it.platform ? ' · ' + esc(shortPlatform(it.platform).replace('FACEBOOK', 'Facebook').replace('EBAY', 'eBay')) : ''}${it.net != null ? ` · ~${money(it.net)} to you (est.)` : ''}`;
 }
 
 function decideButtons(it) {
@@ -604,72 +684,80 @@ async function renderItem(id) {
   const plan = dropPlan(it);
   const needs = (idr.needs_photos || []);
   const lot = it.kind === 'bundle';
-  const working = ['queued', 'running'].includes(it.research_state);
-  const anyListingStale = Object.values(it.listings || {}).some((l) => l.stale && l.title);
   const selling = ['ready', 'listed', 'sold'].includes(it.status);
-  const showListings = !it.bundle_id && (selling || Object.values(it.listings || {}).some((l) => l.title));
-  const showWorks = it.has_function !== false;
+  const decidedOther = ['keep', 'trash'].includes(it.status);
+  const showListings = selling && !it.bundle_id;
+  const canWork = it.has_function !== false;
+  const net = mo ? mo.net : it.net;
+  const where = it.platform || (mo && mo.platform);
 
   view.innerHTML = `
     <div class="row" style="align-items:center"><a href="#/items" class="linkbtn" style="flex:none">‹ Back</a><div class="right num">${pad(it.num)} ${it.is_test ? '<span class="badge test">TEST</span>' : ''} ${it.archived ? '<span class="badge">ARCHIVED</span>' : ''}</div></div>
-    ${photos.length ? `<img class="hero" src="${photoSrc(photos[0].id)}" data-act="view" data-pid="${photos[0].id}" alt="">` : ''}
-    ${photos.length > 1 ? `<div class="strip">${photos.map((p, i) => `<div class="thumb${i === 0 ? ' sel' : ''}"><img src="${photoSrc(p.id)}" data-act="${p.own === false ? 'view' : 'photomenu'}" data-pid="${p.id}" data-i="${i}" alt="">${p.from_num ? `<span class="thumbnum">${pad(p.from_num)}</span>` : ''}</div>`).join('')}</div>` : ''}
 
-    <div class="big-title" data-act="rename" style="cursor:pointer">${esc(it.title)} <span class="muted small">✏️</span></div>
-    ${idr.brand || idr.model_number ? `<div class="muted small">${esc([idr.brand, idr.model, idr.model_number && ('Model ' + idr.model_number), idr.approx_age].filter(Boolean).join(' · '))}</div>` : ''}
+    <div class="idhead">
+      ${photos.length ? `<img class="hero compact" src="${photoSrc(photos[0].id)}" data-act="view" data-pid="${photos[0].id}" alt="">` : ''}
+      <div class="idtext">
+        <div class="big-title" data-act="rename" style="cursor:pointer">${esc(it.title)} <span class="muted small">✏️</span></div>
+        ${idr.brand || idr.model_number ? `<div class="muted small">${esc([idr.brand, idr.model, idr.model_number && ('Model ' + idr.model_number), idr.approx_age].filter(Boolean).join(' · '))}</div>` : ''}
+        ${photos.length > 1 ? `<div class="muted small">${photos.length} photos, all under “Photos” below</div>` : ''}
+      </div>
+    </div>
     ${researchLine(it) ? `<div class="muted small" style="margin-top:4px">${researchLine(it)} ${it.research_state === 'failed' ? `<button class="chip" data-act="run" data-kind="${it.ai_id || lot ? 'research' : 'identify'}">Retry</button>` : ''}</div>` : ''}
 
     ${needs.length && it.needs_info ? `<div class="needs"><b>📸 The AI needs more photos:</b><ul>${needs.map((n) => `<li><b>${esc(n.what)}</b></li>`).join('')}</ul>
       <button class="primary full" data-act="addphoto" data-id="${it.id}">📷 Take these photos</button></div>` : ''}
 
     ${(it.low != null || it.high != null || it.verdict) ? `<div class="summary">${verdictBadge(it.verdict, true)}
-      ${it.low != null || it.high != null ? `<div class="sumline"><b>${range(it.low, it.high)}</b>${it.platform ? ` · ${esc(it.platform)}` : ''}${it.net != null ? ` · <b>~${money(it.net)}</b> to you (est.)` : ''}</div>` : ''}
+      ${it.low != null || it.high != null ? `<div class="sumline"><b>${range(it.low, it.high)}</b>${where ? ` · ${it.chosen_platform ? '' : 'best: '}${esc(where)}` : ''}</div>` : ''}
+      ${net != null ? `<div class="small">≈ <b>${money(net)}</b> to you <span class="muted">(estimate, at the expected sale price${mo && mo.expected != null ? ` ~${money(mo.expected)}` : ''})</span></div>` : ''}
       ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
 
     ${decideButtons(it)}
     ${doneButtons(it)}
-    ${(it.val_stale || anyListingStale) && !working && selling ? `<div class="banner warn">Details changed since the price${anyListingStale ? ' and listing were' : ' was'} worked out.
-      <button class="chip" data-act="run" data-kind="refresh">🔄 Update price${anyListingStale ? ' &amp; listing' : ''}</button></div>` : ''}
     ${!lot && !it.bundle_id && (it.bundle_hint || (val && val.sell_mode === 'bundle')) && it.status === 'new' ? '<div class="banner info">💡 Probably worth bundling with similar items (see "Bundle ideas").</div>' : ''}
-
     ${lot ? lotSection(it) : ''}
+
+    ${!lot && !decidedOther && !it.bundle_id ? conditionBlock(it, canWork) : ''}
+    ${!decidedOther && !it.bundle_id ? updateBlock(it) : ''}
+
     ${showListings ? listingSection(it, plan) : ''}
 
-    ${selling && !lot ? conditionBlock(it, showWorks, true) : ''}
-
-    <details>
+    ${!decidedOther && !it.bundle_id ? `<details data-k="prices">
       <summary>Prices &amp; marketplaces</summary>
       ${(it.low != null || it.high != null) ? `<div class="muted small">${val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)'}</div>
       <div class="prices">
         <div><small>Estimated value</small><b>${range(it.low, it.high)}</b></div>
         <div><small>${it.chosen_platform ? 'Your marketplace' : 'Best marketplace'}</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div>
-        ${mo ? `<div><small>Quick sale</small><b>${money(mo.quick_sale)}</b></div>
-        <div><small>List for</small><b>${money(it.ask_price || mo.list_price)}</b></div>
-        <div><small>Max realistic</small><b>${money(mo.range_high)}</b></div>
+        ${mo ? `<div><small>Expected sale price</small><b>${money(mo.expected)}</b></div>
+        <div><small>Suggested asking price</small><b>${money(mo.list_price)}</b></div>
+        <div><small>Quick sale</small><b>${money(mo.quick_sale)}</b></div>
         <div><small>Lowest offer to accept</small><b>${money(mo.min_offer)}</b></div>
-        <div><small>Est. net to you</small><b>${money(mo.net)}</b></div>` : ''}
+        <div><small>Est. net (at expected price)</small><b>${money(mo.net)}</b></div>` : ''}
       </div>` : '<p class="muted small">No price yet.</p>'}
       ${val && val.comparison ? comparisonCard(it) : (val || (it.identified && !lot) ? `<button class="full" data-act="run" data-kind="research" style="margin:8px 0">📊 Compare marketplaces (one AI request, a few cents)</button>` : '')}
-    </details>
+    </details>` : ''}
 
-    ${!lot && !selling ? `<details><summary>Condition</summary>${conditionBlock(it, showWorks, false)}</details>` : ''}
-    ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length && ['new', 'ready'].includes(it.status) ? `<details><summary>Bundle ideas (${it.suggestions.length})</summary>${suggestSection(it)}</details>` : ''}
+    ${!lot && decidedOther ? `<details data-k="cond"><summary>Condition</summary>${conditionBlock(it, canWork)}</details>` : ''}
+    ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length && ['new', 'ready'].includes(it.status) ? `<details data-k="bundle"><summary>Bundle ideas (${it.suggestions.length})</summary>${suggestSection(it)}</details>` : ''}
 
-    <details>
+    <details data-k="photos">
       <summary>Photos (${photos.length})</summary>
+      ${photos.length ? `<div class="strip">${photos.map((p, i) => `<div class="thumb${i === 0 ? ' sel' : ''}"><img src="${photoSrc(p.id)}" data-act="${p.own === false ? 'view' : 'photomenu'}" data-pid="${p.id}" data-i="${i}" alt="">${p.from_num ? `<span class="thumbnum">${pad(p.from_num)}</span>` : ''}${p.exported_at ? '<span class="thumbsaved">📁</span>' : ''}</div>`).join('')}</div>` : ''}
       <div class="stack">
         <div class="row"><button data-act="addphoto" data-id="${it.id}">📷 Add photos</button><button data-act="addgallery" data-id="${it.id}">🖼️ From gallery</button></div>
-        <div class="row"><button data-act="exportitem">📁 Save to phone folder</button><button data-act="sharephotos">↗️ Share</button></div>
-        <div class="muted small">Photos stay inside JunkSort unless you save or share them.</div>
+        ${!selling ? `<button class="full" data-act="itemphotos">📁 Save photos to phone</button>` : ''}
+        <button class="full" data-act="exportitem">More ways to save (download, ZIP, save all again)</button>
+        <button class="full" data-act="sharephotos">↗️ Share photos (send to an app, not saved to the folder)</button>
+        <div class="muted small">📁 = already saved to Pictures/JunkSort. Photos stay inside JunkSort unless you save or share them.</div>
       </div>
     </details>
 
-    <details>
+    <details data-k="research">
       <summary>Research &amp; sources</summary>
       ${researchDetails(it)}
     </details>
 
-    <details>
+    <details data-k="more">
       <summary>Original price, notes &amp; more</summary>
       ${!lot ? retailBlock(it) : ''}
       <label>Storage location (optional)</label><input id="loc" type="text" value="${esc(it.location || '')}" placeholder="e.g. Garage shelf 2">
@@ -684,14 +772,37 @@ async function renderItem(id) {
     <button class="full deletebtn" data-act="delete">🗑 Delete ${lot ? 'lot' : 'item'} permanently</button>`;
 }
 
-function conditionBlock(it, showWorks, heading) {
-  return `${heading ? '<h2>Condition</h2>' : ''}
-    <div class="chips">${CONDITIONS.filter((c) => showWorks || !['Untested', 'For parts'].includes(c)).map((c) => `<button class="chip${it.condition === c ? ' on' : ''}" data-act="cond" data-c="${c}">${c}</button>`).join('')}</div>
-    ${showWorks ? `<div class="chips">
+// Condition comes from the owner and always wins over what the AI guessed from the photos.
+// "Works?" only shows for things that can work or fail, and never for a factory-sealed product
+// (nobody should open a sealed item just to test it).
+function conditionBlock(it, canWork) {
+  const legacy = it.condition && !CONDITIONS.includes(it.condition) ? it.condition : null; // older items: "New", "Untested"
+  const showWorks = canWork && it.condition !== SEALED;
+  return `<div class="card condcard" id="condcard"><b>Condition</b> <span class="muted small">(you know best: this replaces the AI's guess)</span>
+    <div class="chips">${CONDITIONS.filter((c) => canWork || c !== 'For parts').map((c) => `<button class="chip${it.condition === c ? ' on' : ''}" data-act="cond" data-c="${c}">${c}</button>`).join('')}</div>
+    ${legacy ? `<div class="muted small">Currently "${esc(legacy)}" (older setting). Tap one above to update it.</div>` : ''}
+    ${showWorks ? `<div class="small" style="margin-top:6px">Does it work?</div><div class="chips">
       <button class="chip${it.works === 'yes' ? ' on' : ''}" data-act="works" data-w="yes">✅ Works</button>
-      <button class="chip${it.works === 'unknown' ? ' on' : ''}" data-act="works" data-w="unknown">❔ Not tested</button>
       <button class="chip${it.works === 'no' ? ' on' : ''}" data-act="works" data-w="no">❌ Doesn't work</button>
-    </div>` : ''}`;
+      <button class="chip${!it.works || it.works === 'unknown' ? ' on' : ''}" data-act="works" data-w="unknown">❔ Not tested</button>
+    </div>` : ''}
+    ${it.condition === SEALED ? '<div class="muted small">Sealed: listed as new and unopened. No testing needed.</div>' : ''}
+  </div>`;
+}
+
+// One update action for everything that depends on the details (price, comparison, listings).
+function updateBlock(it) {
+  if (it.kind !== 'bundle' && !it.identified && !it.ai_id) return '';
+  if (updatingNow(it)) {
+    return `<div class="banner info updating" id="updating"><span class="spin">⏳</span> <b>Updating price &amp; listing…</b>
+      <div class="small">Usually under a minute. You can keep scanning; JunkSort tells you when it's done.</div></div>`;
+  }
+  const staleListings = Object.values(it.listings || {}).filter((l) => l.stale && l.title && !l.edited);
+  if (!(it.val_stale || staleListings.length)) return '';
+  const hasListing = Object.values(it.listings || {}).some((l) => l.title);
+  return `<div class="banner warn" id="updatebox">Details changed since the price${hasListing ? ' and listing were' : ' was'} worked out.
+    <button class="full primary" data-act="run" data-kind="refresh" style="margin-top:8px">🔄 Update price${hasListing ? ' &amp; listing' : ''}</button>
+    <div class="muted small">One AI request (a few cents, within your budget).${Object.values(it.listings || {}).some((l) => l.edited) ? ' Listing text you edited yourself is kept.' : ''}</div></div>`;
 }
 
 function retailBlock(it) {
@@ -716,19 +827,20 @@ function comparisonCard(it) {
         ${o.key === it.chosen_platform && o.key !== val.recommended ? '<span class="badge v-blue">Your choice</span>' : ''}
         ${!o.viable ? '<span class="badge">Not a good fit</span>' : ''}</div>
       <div class="cmpgrid">
-        <span>Ask</span><b>${money(o.list_price)}</b>
+        <span>Suggested ask</span><b>${money(o.list_price)}</b>
         <span>Sells for</span><b>${range(o.range_low, o.range_high)}</b>
+        <span>Expected sale</span><b>${o.expected != null ? '~' + money(o.expected) : '—'}</b>
         <span>Est. fees</span><b>${o.fees == null ? '—' : '~' + money2c(o.fees)}</b>
         <span>Shipping</span><b>${o.local_only ? 'Local pickup only' : `${o.shipping_cost != null ? '~' + money(o.shipping_cost) : 'unknown'} · ${o.shipping_paid_by === 'seller' ? 'you pay' : 'buyer pays'}`}</b>
         ${o.local_only ? '' : `<span>Packaging</span><b>~${money2c(o.packaging)}</b>`}
-        ${!o.local_only && o.buyer_total != null && o.shipping_paid_by === 'buyer' && o.shipping_cost != null ? `<span>Buyer pays</span><b>~${money(o.buyer_total)} total</b>` : ''}
-        <span>Est. net to you</span><b class="net">${money(o.net)}</b>
+        ${!o.local_only && o.buyer_total != null && o.shipping_paid_by === 'buyer' && o.shipping_cost != null ? `<span>Buyer pays</span><b>~${money(o.buyer_total)} <span class="muted small">(expected price + shipping)</span></b>` : ''}
+        <span>Est. net to you</span><b class="net">${money(o.net)} <span class="muted small">(at expected price)</span></b>
       </div>
       <div class="muted small">${o.viable ? '' : '<b>Not a good fit:</b> '}${esc(o.why)} ${o.viable && o.demand ? `· demand: ${esc(o.demand)}` : ''}${o.fee_note ? ` · ${esc(o.fee_note)}` : ''}</div>
       ${o.key !== chosen ? `<button class="smallbtn" data-act="choosemkt" data-k="${o.key}">${o.viable ? 'Use' : 'Use anyway:'} ${esc(o.platform)}</button>` : ''}
     </div>`).join('');
-  return `<details class="cmpwrap" open><summary>Compare marketplaces (${cmp.length})</summary>${rows}
-    <p class="muted small">All rough estimates to help you decide, not accounting: buyers pay shipping (eBay's fee also applies to the shipping they pay), so postage is not taken out of your money. Fees: eBay ~13.6% + $0.30–0.40; Facebook local pickup $0; Vinted $0 for sellers; Mercari 10%; Poshmark 20%. Net uses the middle of the "sells for" range. No selling-time guarantees.</p>
+  return `<details class="cmpwrap" data-k="cmp" open><summary>Compare marketplaces (${cmp.length})</summary>${rows}
+    <p class="muted small">All rough estimates to help you decide, not accounting: buyers pay shipping (eBay's fee also applies to the shipping they pay), so postage is not taken out of your money. Fees: eBay ~13.6% + $0.30–0.40; Facebook local pickup $0; Vinted $0 for sellers; Mercari 10%; Poshmark 20%. <b>Fees, "buyer pays" and net are worked out at the expected sale price (the middle of the "sells for" range), not at the asking price.</b> No selling-time guarantees.</p>
     <button class="smallbtn" data-act="run" data-kind="research">🔄 Update comparison</button></details>`;
 }
 function money2c(n) { return n == null ? '—' : '$' + Number(n).toFixed(2); }
@@ -776,19 +888,28 @@ function listingSection(it, plan) {
   const { keys, main } = listingTabs(it);
   if (!listingKey || !keys.includes(listingKey)) listingKey = main;
   const k = listingKey;
+  const name = (MKT[k] || {}).name || k;
   const l = (it.listings || {})[k];
   const opt = ((it.ai_val && it.ai_val.comparison) || []).find((o) => o.key === k);
   const price = k === main ? (it.ask_price ?? (l && l.price) ?? (opt && opt.list_price) ?? it.price) : ((l && l.price) ?? (opt && opt.list_price));
   const working = (it.jobs || []).some((j) => j.kind === 'listing' && (j.platform === k || !j.platform) && ['queued', 'submitted', 'finishing', 'blocked'].includes(j.state));
   const researching = ['queued', 'running'].includes(it.research_state);
   const listedHere = (it.listed_on || []).includes(k);
-  let h = `<h2>Listing</h2>
-    <div class="chips hscroll">${keys.map((x) => `<button class="chip${x === k ? ' on' : ''}" data-act="ltab" data-k="${x}">${esc((MKT[x] || {}).name || x)}${(it.listed_on || []).includes(x) ? ' ✓' : ''}${x === main ? ' ★' : ''}</button>`).join('')}</div>`;
-  if (!l || !l.title) h += `<div class="card">${working ? `<span class="spin">⏳</span> ${researching ? 'Waiting for research to finish, then writing your listing…' : 'Writing your listing…'}` : `<button class="full" data-act="genlisting" data-k="${k}">✍️ Write ${esc((MKT[k] || {}).name || k)} listing</button><div class="muted small">Uses the existing research (no new web search).</div>`}</div>`;
+  const own = (it.photo_list || []).filter((p) => p.own !== false);
+  const saved = own.filter((p) => p.exported_at).length;
+  let h = `<h2>Sell it</h2>
+    <div class="chips hscroll">${keys.map((x) => `<button class="chip${x === k ? ' on' : ''}" data-act="ltab" data-k="${x}">${esc((MKT[x] || {}).name || x)}${(it.listed_on || []).includes(x) ? ' ✓' : ''}${x === main ? ' ★' : ''}</button>`).join('')}</div>
+    ${it.status !== 'sold' ? `<div class="sellrow">
+      <button class="primary" data-act="itemphotos">📁 Save photos to phone</button>
+      <button class="primary" data-act="openmarket">🛒 Open ${esc(shortPlatform(name).replace('FACEBOOK', 'Facebook').replace('EBAY', 'eBay'))}</button>
+    </div>
+    <div class="muted small">${own.length ? (saved >= own.length ? `✓ All ${own.length} photos are in Pictures/JunkSort${it.export_folder ? '/' + esc(it.export_folder) : ''}` : saved ? `${saved} of ${own.length} photos saved · ${own.length - saved} new to save` : `${own.length} photos not saved to the phone yet`) : 'No photos yet'}</div>` : ''}`;
+  if (!l || !l.title) h += `<div class="card">${working ? `<span class="spin">⏳</span> ${researching ? 'Waiting for the price research, then writing your listing…' : 'Writing your listing…'}` : `<button class="full" data-act="genlisting" data-k="${k}">✍️ Write ${esc(name)} listing</button><div class="muted small">Uses the existing research (no new web search).</div>`}</div>`;
   else h += `<div class="card">
-      ${l.stale ? '<div class="banner warn">Item details changed since this was written. <button class="chip" data-act="genlisting" data-k="' + k + '">Rewrite</button></div>' : ''}
+      ${l.stale && l.edited ? `<div class="banner info">You edited this listing yourself, so it was kept as is. Check it still matches the condition and details. <button class="chip" data-act="genlisting" data-k="${k}">Replace with a new one</button></div>` : ''}
+      ${working ? '<div class="small"><span class="spin">⏳</span> Rewriting this listing…</div>' : ''}
       ${l.warnings && l.warnings.length ? `<div class="banner warn"><b>Check before posting:</b><ul style="margin:4px 0 0 18px;padding:0">${l.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
-      <div class="muted small">For ${esc(l.platform)} · asking ${money(price)}${MKT[k] && !MKT[k].ships ? ' · local pickup only' : ''}</div>
+      <div class="muted small">For ${esc(l.platform)}${MKT[k] && !MKT[k].ships ? ' · local pickup only' : ''}${l.edited ? ' · edited by you' : ''}</div>
       <label>Title</label><pre class="listing">${esc(l.title)}</pre>
       <label>Description</label><pre class="listing">${esc(l.description)}</pre>
       ${l.keywords && l.keywords.length ? `<div class="muted small">Keywords: ${esc(l.keywords.join(', '))}</div>` : ''}
@@ -796,14 +917,14 @@ function listingSection(it, plan) {
       <div class="stack">
         <div class="row"><button data-act="copy" data-what="title">📋 COPY TITLE</button><button data-act="copy" data-what="desc">📋 COPY DESCRIPTION</button></div>
         <button class="full" data-act="copy" data-what="all">📋 COPY COMPLETE LISTING</button>
-        <div class="row"><button data-act="sharephotos">🖼️ SAVE / SHARE PHOTOS</button><button data-act="openmarket">🛒 OPEN ${esc(shortPlatform((MKT[k] || {}).name || k))}</button></div>
         <div class="row"><button data-act="editlisting">✏️ Edit</button><button data-act="genlisting" data-k="${k}">🔁 Rewrite</button></div>
       </div></div>`;
   h += `<div class="card">
-    <label>Asking price on ${esc((MKT[k] || {}).name || k)} ($)</label><input id="ask" data-k="${k}" data-main="${k === main ? 1 : 0}" type="number" inputmode="decimal" value="${price != null ? price : ''}">
+    <label>Asking price on ${esc(name)} ($)</label><input id="ask" data-k="${k}" data-main="${k === main ? 1 : 0}" type="number" inputmode="decimal" value="${price != null ? price : ''}">
+    ${opt && opt.expected != null ? `<div class="muted small">Expected to sell for about ${money(opt.expected)}${opt.net != null ? `, about ${money(opt.net)} to you` : ''}. Estimates use the expected sale price, not your asking price.</div>` : ''}
     <div class="stack">
-    ${it.status !== 'sold' ? (listedHere ? `<button class="full" data-act="unlisted" data-k="${k}">✓ Listed on ${esc((MKT[k] || {}).name || k)} (tap to undo)</button>`
-      : `<button class="primary full" data-act="listedon" data-k="${k}">✅ I posted it on ${esc((MKT[k] || {}).name || k)}</button>`) : ''}
+    ${it.status !== 'sold' ? (listedHere ? `<button class="full" data-act="unlisted" data-k="${k}">✓ Listed on ${esc(name)} (tap to undo)</button>`
+      : `<button class="primary full" data-act="listedon" data-k="${k}">✅ I posted it on ${esc(name)}</button>`) : ''}
     ${it.status === 'listed' && it.listed_at ? `<div class="muted small">Listed ${new Date(it.listed_at).toLocaleDateString()} (${plan ? plan.days : 0} days ago)${(it.listed_on || []).length ? ' on ' + it.listed_on.map((x) => (MKT[x] || {}).name || x).join(', ') : ''}</div>` : ''}
     ${plan && it.status === 'listed' ? `<div class="muted small">Price plan: ${plan.steps.map((st) => st.price == null ? `day ${st.day}: consider donating` : `day ${st.day}: ${money(st.price)}`).join(' → ')}</div>
        ${isOverdue(it) ? `<div class="banner warn">⏰ ${plan.now.price == null ? 'This has been listed a while. Consider donating or a final low price.' : `Time to drop the price to ${money(plan.now.price)}.`}
@@ -981,6 +1102,7 @@ async function decide(id, st, force) {
       return;
     }
   }
+  if (st === 'ready') watching.set(id, { num: it && it.num, since: Date.now() });
   await patch(id, DECIDE[st]);
   afterDecision(`Saved: ${DECIDE_LABEL[st]}${st === 'ready' ? '. Price and listing on the way' : ''}`);
 }
@@ -1047,7 +1169,7 @@ function deleteWarning(list) {
 
 function afterDecision(msg) {
   toast(msg);
-  if (location.hash.startsWith('#/item/')) location.hash = '#/items'; else render();
+  render(); // stay where you are; "‹ Back" returns to the list
 }
 
 async function runReset() {
@@ -1136,8 +1258,8 @@ async function sha256(blob) {
   return [...new Uint8Array(d)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function exportPlan(mode, ids) {
-  return api('/api/export/plan', { method: 'POST', json: { mode, ids } });
+async function exportPlan(mode, ids, onlyNew) {
+  return api('/api/export/plan', { method: 'POST', json: { mode, ids, only_new: !!onlyNew } });
 }
 
 function exportPhotosSheet(list, label) {
@@ -1173,7 +1295,8 @@ async function getPhotoFolder(forcePick) {
 function folderSetupSheet(then) {
   sheet(`<h2>📁 Choose where photos go (one time)</h2>
     <ol class="steps"><li>Tap <b>Choose folder</b>.</li><li>Open <b>Pictures</b>.</li><li>Tap <b>Use this folder</b>, then <b>Allow</b>.</li></ol>
-    <p class="small">JunkSort makes <b>Pictures/JunkSort/001 - Item name/</b> folders. eBay and Facebook can pick photos from them. Your phone may ask to allow it again after a restart.</p>
+    <p class="small">JunkSort makes <b>Pictures/JunkSort/001 - Item name/</b> folders. eBay and Facebook can pick photos from them.</p>
+    <p class="muted small">Why Android asks: a web app may only write to a folder you choose. JunkSort can't see any other files. Your phone may ask to allow it again after a restart.</p>
     <div class="row"><button data-act="closesheet">Cancel</button><button class="primary" data-act="folderpick" data-then="${esc(then || '')}">Choose folder</button></div>`);
 }
 
@@ -1201,12 +1324,12 @@ async function writePhoto(dir, baseName, blob, hash) {
 }
 
 let exporting = false;
-async function exportPhotos(mode, ids, how) {
+async function exportPhotos(mode, ids, how, opts = {}) {
   if (exporting) return;
   if (how === 'folder' && !('showDirectoryPicker' in window)) how = 'download';
   if (how === 'folder' && !folderHandle && !(await idb.kvGet('photoDir').catch(() => null)) && !exportPhotos.setupShown) {
     exportPhotos.setupShown = true;
-    exportPhotos.pending = { mode, ids, how };
+    exportPhotos.pending = { mode, ids, how, opts };
     return folderSetupSheet('resume');
   }
   exporting = true;
@@ -1217,8 +1340,18 @@ async function exportPhotos(mode, ids, how) {
     await api('/api/export/done', { method: 'POST', json: { photos: marks.splice(0), folders: { ...folders } } });
   };
   try {
-    const plan = await exportPlan(mode, ids);
+    const plan = await exportPlan(mode, ids, opts.onlyNew);
     total = plan.items.reduce((a, x) => a + x.photos.length, 0);
+    if (!total && opts.item) {
+      const it = opts.item, n = (it.photo_list || []).filter((p) => p.own !== false).length;
+      if (!n) { toast('This item has no photos yet'); return; }
+      sheet(`<h2>Photos of ${pad(it.num)} are already saved</h2>
+        <p class="small">All ${n} photo${n === 1 ? ' is' : 's are'} in <b>Pictures/JunkSort${it.export_folder ? '/' + esc(it.export_folder) : ''}</b>. eBay and Facebook can pick them from there.</p>
+        <div class="stack"><button class="full" data-act="exportgo" data-how="folder" data-ids="${it.id}">📁 Save them again (if you deleted them from the phone)</button>
+        <button class="full" data-act="closesheet">OK</button></div>
+        <p class="muted small">Saving again never makes duplicates: a photo already in the folder is left as is.</p>`);
+      return;
+    }
     if (!total) {
       toast(plan.waiting ? `${plan.waiting} selling item${plan.waiting > 1 ? 's are' : ' is'} still being identified. Export them a little later.` : 'No new photos to save', 4000);
       return;
@@ -1274,6 +1407,12 @@ async function exportPhotos(mode, ids, how) {
     }
   } catch (e) {
     if (e && e.name === 'AbortError') toast('Cancelled. Nothing was marked as saved');
+    else if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) {
+      folderHandle = null;
+      sheet(`<h2>The phone didn't allow saving</h2><p class="small">Android asks permission for each folder an app can write to, and may ask again after a restart. Nothing was marked as saved${done ? ` (except the ${done} photo${done === 1 ? '' : 's'} written before it stopped)` : ''}.</p>
+        <ol class="steps"><li>Tap <b>Choose folder</b>.</li><li>Open <b>Pictures</b> (or Pictures/JunkSort).</li><li>Tap <b>Use this folder</b>, then <b>Allow</b>.</li></ol>
+        <div class="row"><button data-act="closesheet">Not now</button><button class="primary" data-act="folderpick">Choose folder</button></div>`);
+    }
     else toast('Saving photos stopped: ' + (e.message || e) + '. Photos not saved are offered again next time', 5000);
     try { await flushMarks(); } catch (x) { /* only successful writes were queued */ }
   } finally {
@@ -1512,9 +1651,30 @@ $('#zipInput').addEventListener('change', (e) => { const f = e.target.files[0]; 
 document.addEventListener('click', async (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
+  const key = busyKey(el);
+  if (inflight.has(key) || el.classList.contains('busy')) { e.preventDefault(); return; } // already working on it
+  const act = el.dataset.act;
+  const async_ = el.tagName === 'BUTTON' && BUSY_LABEL[act] || act === 'cond' || act === 'works';
+  const retryData = { ...el.dataset }; delete retryData.label;
+  if (async_) { inflight.add(key); setBusy(el, true); }
+  try { await handleAction(e, el); }
+  catch (err) {
+    const msg = (err && err.message) || String(err);
+    const offline = !navigator.onLine || /failed to fetch|network/i.test(msg);
+    toast(`${offline ? 'No connection. Nothing was saved' : "Couldn't finish: " + msg}.`, 6000, async_ ? () => {
+      const again = [...document.querySelectorAll('[data-act]')].find((b) => Object.keys(retryData).every((k) => b.dataset[k] === retryData[k]) && !b.closest('#toast'));
+      if (again) again.click(); else toast('Open the item again and retry');
+    } : null);
+    if (act === 'cond' || act === 'works') render(); // put the chips back to what was really saved
+  } finally {
+    if (async_) { inflight.delete(key); document.querySelectorAll('button.busy').forEach((b) => { if (busyKey(b) === key) setBusy(b, false); }); }
+  }
+});
+
+async function handleAction(e, el) {
   const act = el.dataset.act, id = el.dataset.id;
   const it = current;
-  try {
+  {
     switch (act) {
       case 'scan': return (S && S.settings.camera === 'phone') ? openCamera(null, false) : openBatchCamera();
       case 'gallery': return openCamera(null, true);
@@ -1532,8 +1692,14 @@ document.addEventListener('click', async (e) => {
       case 'closesheet': return sheet(null);
       case 'filter': filter = el.dataset.f; return renderItems();
       case 'tk': await patch(it.id, { trash_kind: el.dataset.k }); return render();
-      case 'cond': await patch(it.id, { condition: el.dataset.c, ...(el.dataset.c === 'Untested' ? { works: 'unknown' } : el.dataset.c === 'For parts' ? { works: 'no' } : {}) }); return render();
-      case 'works': await patch(it.id, { works: el.dataset.w }); return render();
+      case 'cond': case 'works': {
+        el.parentElement.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === el));
+        const body = act === 'cond' ? { condition: el.dataset.c, ...(el.dataset.c === 'For parts' ? { works: 'no' } : {}) } : { works: el.dataset.w };
+        if (act === 'cond' && el.dataset.c === it.condition) return;
+        if (act === 'works' && el.dataset.w === (it.works || 'unknown')) return;
+        await patch(it.id, body);
+        toast('Saved', 1200); return render();
+      }
       case 'setstatus': await patch(it.id, { status: el.dataset.st, ...(el.dataset.st === 'listed' && $('#ask') && $('#ask').value ? { ask_price: $('#ask').value } : {}) }); toast('Saved'); return render();
       case 'dropped': await patch(it.id, { ask_price: el.dataset.p }); toast('Price updated'); return render();
       case 'rename': {
@@ -1547,7 +1713,10 @@ document.addEventListener('click', async (e) => {
       case 'toggletest': await patch(it.id, { is_test: !it.is_test }); return render();
       case 'run': {
         const r = await api(`/api/items/${(it && it.id) || id}/run`, { method: 'POST', json: { kind: el.dataset.kind } });
-        current = r.item; toast(el.dataset.kind === 'listing' ? 'Writing listing…' : 'Research started'); await refresh(true); return render();
+        current = r.item;
+        watching.set(r.item.id, { num: r.item.num, since: Date.now() });
+        toast(el.dataset.kind === 'refresh' ? 'Updating price & listing…' : el.dataset.kind === 'identify' ? 'Identifying again…' : 'Research started');
+        await refresh(true); schedule(); return render();
       }
       case 'decideforce': sheet(null); return decide(id, el.dataset.st, true);
       case 'bulkdecide': return bulkDecide(el.dataset.st);
@@ -1684,7 +1853,8 @@ document.addEventListener('click', async (e) => {
       }
       case 'genlisting': {
         const r = await api(`/api/items/${it.id}/run`, { method: 'POST', json: { kind: 'listing', platform: el.dataset.k } });
-        current = r.item; listingKey = el.dataset.k; toast('Writing listing…'); await refresh(true); return render();
+        current = r.item; listingKey = el.dataset.k; watching.set(r.item.id, { num: r.item.num, since: Date.now() });
+        toast('Writing listing…'); await refresh(true); schedule(); return render();
       }
       case 'choosemkt': { await patch(it.id, { chosen_platform: el.dataset.k }); listingKey = el.dataset.k; toast('Marketplace changed'); return render(); }
       case 'listedon': { await patch(it.id, { listed_on_add: el.dataset.k }); toast('Marked as listed'); return render(); }
@@ -1727,11 +1897,15 @@ document.addEventListener('click', async (e) => {
       case 'exportsel': { const list = S.items.filter((x) => selected.has(x.id)); return exportPhotosSheet(list); }
       case 'exportnew': return exportPhotos('new', null, 'folder');
       case 'exportitem': return exportPhotosSheet([it], `Save photos of ${pad(it.num)}`);
-      case 'exportgo': { sheet(null); return exportPhotos('items', (el.dataset.ids || '').split(','), el.dataset.how); }
+      case 'itemphotos': {
+        if (!('showDirectoryPicker' in window)) return exportPhotosSheet([it], `Save photos of ${pad(it.num)}`);
+        return exportPhotos('items', [it.id], 'folder', { onlyNew: true, item: it });
+      }
+      case 'exportgo': { sheet(null); return exportPhotos('items', (el.dataset.ids || '').split(','), el.dataset.how); } // all photos again (same files are reused, never duplicated)
       case 'folderpick': {
         sheet(null);
         try { await getPhotoFolder(true); toast('Folder set. Photos will go to Pictures/JunkSort'); } catch (e) { if (e.name !== 'AbortError') toast(e.message); return; }
-        if (el.dataset.then === 'resume' && exportPhotos.pending) { const p = exportPhotos.pending; exportPhotos.pending = null; return exportPhotos(p.mode, p.ids, p.how); }
+        if (el.dataset.then === 'resume' && exportPhotos.pending) { const p = exportPhotos.pending; exportPhotos.pending = null; return exportPhotos(p.mode, p.ids, p.how, p.opts); }
         return render();
       }
       case 'exportyes': {
@@ -1777,8 +1951,8 @@ document.addEventListener('click', async (e) => {
       }
       case 'logout': token = ''; localStorage.removeItem('js_token'); return renderLogin();
     }
-  } catch (err) { toast(err.message || String(err), 4000); }
-});
+  }
+}
 
 // Save the asking price when the field loses focus.
 document.addEventListener('change', async (e) => {
@@ -1822,6 +1996,7 @@ async function refresh(force) {
       const sum = S.items.find((i) => i.id === current.id);
       if (sum && (sum.updated_at !== current.updated_at || force)) current = await api('/api/items/' + current.id);
     }
+    if (watching.size) await checkWatched();
   } catch (e) { return; }
   const active = document.activeElement;
   const typing = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
@@ -1830,7 +2005,7 @@ async function refresh(force) {
 
 function schedule() {
   clearTimeout(pollTimer);
-  const busy = pending.length || (S && S.items.some((i) => ['queued', 'running'].includes(i.research_state))) ||
+  const busy = pending.length || watching.size || (S && S.items.some((i) => ['queued', 'running'].includes(i.research_state))) ||
     (current && (current.jobs || []).some((j) => ['queued', 'submitted', 'finishing'].includes(j.state)));
   pollTimer = setTimeout(async () => {
     if (document.visibilityState === 'visible') { if (pending.length) await flushOutbox(); else await refresh(); }

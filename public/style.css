@@ -200,3 +200,21 @@ details.danger summary { color: var(--red); }
 .camsell { width: 84px; min-height: 64px; background: #222; color: #fff; border: 2px solid #555; font-size: 15px; }
 .camsell.on { background: #17803d; border-color: #4cc274; }
 .camsame:disabled, .camsell:disabled { opacity: .4; }
+
+/* 2.1.2: immediate button feedback */
+button.busy { opacity: .65; pointer-events: none; }
+button.chip.busy { opacity: 1; box-shadow: 0 0 0 3px rgba(31,95,191,.35); }
+button:active { transform: scale(.97); }
+#toast.err { display: flex; align-items: center; gap: 10px; border-radius: 16px; }
+.toastbtn { min-height: 36px; padding: 4px 14px; border-radius: 99px; background: var(--bg); color: var(--text); font-weight: 700; flex: none; }
+
+/* 2.1.2: compact item header, sell row */
+.idhead { display: flex; gap: 12px; align-items: flex-start; margin-top: 6px; }
+.hero.compact { width: 38%; max-width: 180px; aspect-ratio: 1; flex: none; object-fit: cover; }
+.idtext { flex: 1; min-width: 0; }
+.sellrow { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0 4px; }
+.sellrow button { min-height: 56px; font-size: 16px; }
+.thumb { position: relative; }
+.thumbsaved { position: absolute; right: 2px; bottom: 2px; font-size: 12px; }
+.condcard .chips { margin-top: 6px; }
+.banner.updating { border-left: 4px solid #1f5fbf; }
