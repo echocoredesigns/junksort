@@ -55,7 +55,7 @@ function listEntry(it) {
 async function fullItem(env, itemId) {
   const it = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(itemId).first();
   if (!it) return null;
-  const { results: own } = await env.DB.prepare(`SELECT id, pos, bytes, created_at FROM photos WHERE item_id=? ORDER BY pos, created_at`).bind(itemId).all();
+  const { results: own } = await env.DB.prepare(`SELECT id, pos, bytes, created_at, exported_at FROM photos WHERE item_id=? ORDER BY pos, created_at`).bind(itemId).all();
   const { results: jobs } = await env.DB.prepare(`SELECT kind, state, cost, error, created_at, updated_at, model, platform FROM jobs WHERE item_id=? ORDER BY created_at DESC LIMIT 20`).bind(itemId).all();
   const val = parseJSON(it.ai_val);
   const listings = allListings(it);
@@ -268,7 +268,7 @@ async function patchItem(env, ctx, itemId, body, origin) {
   if ('user_title' in body && changed('user_title', str(body.user_title, 200))) { set('user_title', str(body.user_title, 200)); meaningful = true; }
   if ('user_notes' in body && changed('user_notes', str(body.user_notes, 2000))) { set('user_notes', str(body.user_notes, 2000)); meaningful = true; }
   if ('condition' in body) {
-    const ok = ['New', 'Like new', 'Good', 'Fair', 'Poor', 'Untested', 'For parts'];
+    const ok = ['New — factory sealed', 'New — open box', 'Like new', 'Good', 'Fair', 'Poor', 'For parts', 'New', 'Untested']; // last two: older items
     const v = ok.includes(body.condition) ? body.condition : null;
     if (changed('condition', v)) { set('condition', v); meaningful = true; }
   }
@@ -596,7 +596,7 @@ async function exportPlan(env, body) {
     const { results: ph } = await env.DB.prepare(
       `SELECT p.id, p.item_id, p.pos, p.exported_at, p.export_name, p.export_hash, i.num AS item_num FROM photos p JOIN items i ON i.id=p.item_id
        WHERE p.item_id IN (${ids.map(() => '?').join(',')}) ORDER BY CASE WHEN p.item_id=? THEN 0 ELSE 1 END, i.num, p.pos, p.created_at`).bind(...ids, it.id).all();
-    const photos = mode === 'new' ? ph.filter((p) => !p.exported_at) : ph;
+    const photos = (mode === 'new' || body.only_new) ? ph.filter((p) => !p.exported_at) : ph;
     if (!photos.length) continue;
     out.push({ id: it.id, num: it.num, title: named || 'Item', folder: it.export_folder || null, photos, all_count: ph.length });
   }
@@ -798,10 +798,11 @@ async function api(request, env, ctx, url) {
       // "Update price & listing": one research request, then rewrite existing listings once it finishes.
       await enqueue(env, it, 'research', { manual: true });
       const ls = allListings(it);
-      for (const k of Object.keys(ls)) if (MARKETS[k] && ls[k].title) await enqueue(env, it, 'listing', { manual: true, platform: k });
+      // Listings the owner edited by hand are kept; they get rewritten only with an explicit "Rewrite".
+      for (const k of Object.keys(ls)) if (MARKETS[k] && ls[k].title && !ls[k].edited) await enqueue(env, it, 'listing', { manual: true, platform: k });
     } else if (kind === 'listing') {
       const k = body.platform && MARKETS[body.platform] ? body.platform : null;
-      await enqueue(env, it, 'listing', { manual: true, platform: k });
+      await enqueue(env, it, 'listing', { manual: 2, platform: k }); // explicit rewrite: may replace edited text
     } else {
       await enqueue(env, it, kind, { manual: true });
     }

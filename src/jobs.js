@@ -63,19 +63,27 @@ export async function budgetStatus(env, s) {
 }
 
 export async function enqueue(env, item, kind, { manual = false, delayMs = 0, platform = null } = {}) {
+  const manualVal = manual === 2 ? 2 : (manual ? 1 : 0);
   // Avoid duplicates: if the same job is already waiting, refresh it instead.
   const existing = await env.DB.prepare(
     `SELECT id FROM jobs WHERE item_id=? AND kind=? AND COALESCE(platform,'')=? AND state IN ('queued','blocked')`
   ).bind(item.id, kind, platform || '').first();
   const now = Date.now();
+  if (!existing && manualVal !== 2 && (kind === 'research' || kind === 'listing')) {
+    // Already being worked on for these exact details (e.g. Update tapped twice): don't pay twice.
+    const busy = await env.DB.prepare(
+      `SELECT id FROM jobs WHERE item_id=? AND kind=? AND COALESCE(platform,'')=? AND state IN ('submitted','finishing') AND edit_rev>=? AND id_rev>=?`
+    ).bind(item.id, kind, platform || '', item.edit_rev, item.id_rev).first();
+    if (busy) return;
+  }
   if (existing) {
     await env.DB.prepare(`UPDATE jobs SET edit_rev=?, id_rev=?, manual=MAX(manual,?), updated_at=?, next_check_at=? WHERE id=?`)
-      .bind(item.edit_rev, item.id_rev, manual ? 1 : 0, now, now + delayMs, existing.id).run();
+      .bind(item.edit_rev, item.id_rev, manualVal, now, now + delayMs, existing.id).run();
   } else {
     await env.DB.prepare(
       `INSERT INTO jobs (id,item_id,kind,state,edit_rev,id_rev,month,manual,created_at,updated_at,next_check_at,platform)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`
-    ).bind(uid(), item.id, kind, 'queued', item.edit_rev, item.id_rev, monthKey(), manual ? 1 : 0, now, now, now + delayMs, platform).run();
+    ).bind(uid(), item.id, kind, 'queued', item.edit_rev, item.id_rev, monthKey(), manualVal, now, now, now + delayMs, platform).run();
   }
   if (kind !== 'listing') await setResearchState(env, item.id);
 }
@@ -275,6 +283,8 @@ async function applyListing(env, job, item, data) {
   const map = allListings(item);
   const cur = map[key];
   if (cur && cur.rev != null && job.edit_rev < cur.rev) return 'superseded';
+  // Text the owner edited is never replaced except by an explicit "Rewrite" (manual=2).
+  if (cur && cur.edited && cur.title && job.manual !== 2) return 'superseded';
   data.warnings = item.kind === 'bundle' ? [] : listingWarnings(item);
   if (item.kind === 'bundle' && !item.ai_val) data.warnings.push('Lot price is not researched yet.');
   map[key] = { ...data, platform: MARKETS[key] ? MARKETS[key].name : data.platform, key, rev: job.edit_rev, at: Date.now(), price: cur && cur.price != null ? cur.price : undefined };

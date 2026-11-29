@@ -143,7 +143,9 @@ export const LISTING_SCHEMA = obj({
 
 const RULES = `Hard rules:
 - Never invent model numbers, specifications, dates, materials or condition details. If something is not visible or not known, use null or say "unknown".
-- Never state or imply the item works unless the owner confirmed "works: yes". If works is "unknown", treat it as untested.
+- OWNER-CONFIRMED FACTS (owner_condition, works, owner notes, corrected name) ALWAYS override anything in ai_identification, including its visible_condition, missing_components and uncertainty notes.
+- "New — factory sealed" means unopened in the original manufacturer seal: describe and price it as new and sealed, assume contents are complete as packaged, and never mention testing, missing parts or checking the contents. "New — open box" means new and unused but opened.
+- Never state or imply the item works unless the owner confirmed "works: yes". If works is "unknown" and the item is not factory sealed, treat it as untested.
 - Never invent prices, sales, listings, links or sources. Never claim you saw Facebook Marketplace listings unless a search result actually showed them.
 - Avoid false precision: round prices to sensible whole dollars and give ranges. Do not give numeric probabilities of selling or guaranteed selling times.
 - Never recommend trashing an item that could be rare, collectible or valuable just because an early estimate is low; use verdict "blue" (needs more research) instead.
@@ -166,13 +168,21 @@ Marketplace rules:
 - Facebook sold prices are not public: estimate local value from accessible local asking prices, eBay sold prices, retail prices and condition, and say it is an estimate.
 Verdicts: green = worth selling individually (net >= $${s.minNet}); yellow = borderline or worth bundling; red = low value (donate/trash suggested); blue = needs more identification or research.`;
 
+// Testing only applies to things that can work or fail, and never to a factory-sealed product.
+export const isSealed = (c) => c === 'New — factory sealed';
+function worksFor(item, id) {
+  if (isSealed(item.condition)) return 'not applicable: factory sealed, unopened (do not mention testing)';
+  if (id && id.has_function === false) return 'not applicable: item has no working function';
+  return item.works || 'unknown';
+}
+
 function itemContext(item) {
   const id = item.ai_id ? JSON.parse(item.ai_id) : null;
   return {
     owner_corrected_name: item.user_title || null,
     owner_notes: item.user_notes || null,
     owner_condition: item.condition || 'not specified',
-    works: item.works || 'unknown',
+    works: worksFor(item, id),
     ai_identification: id
   };
 }
@@ -182,7 +192,7 @@ function memberContext(m) {
   const val = m.ai_val ? JSON.parse(m.ai_val) : null;
   return {
     number: m.num, name: m.user_title || (id && (id.short_name || id.title)) || 'unknown',
-    condition: m.condition || 'not specified', works: m.works || 'unknown',
+    condition: m.condition || 'not specified', works: worksFor(m, id),
     identification: id && { item_type: id.item_type, brand: id.brand, model: id.model, model_number: id.model_number, size_class: id.size_class, visible_condition: id.visible_condition },
     individual_estimate: val ? { evidence: (val.evidence || []).slice(0, 4), options: val.options || null, range_low: val.range_low, range_high: val.range_high } : (id ? { prelim_low: id.prelim_low, prelim_high: id.prelim_high } : null)
   };
@@ -265,7 +275,7 @@ export function buildListingRequest(env, item, s, platform, price, members = nul
     max_output_tokens: 3000,
     input: [
       { role: 'developer', content: `You write ready-to-paste marketplace listings for a private seller decluttering at home.\nTarget platform: ${platform}.\n${local ? `- LOCAL PICKUP ONLY in ${s.city || 'the area'}; never offer shipping. Friendly, straightforward local-selling language, short paragraphs, no hype.` : ''}\n- eBay: accurate, searchable title (brand, model, model number, key specs; max 80 characters); clear item specifics in the description. ${s.freeShipping ? 'Free shipping is offered.' : 'Buyer pays shipping (calculated at checkout).'}
-- Vinted / Mercari / Poshmark: buyer pays shipping via the platform label.\n- Vinted / Poshmark / Mercari: brand, size, material, measurements if known; concise.\n${Array.isArray(members) ? '- This is a LOT: the title says "Lot of N ..." and the description lists each item with its condition.\n' : ''}Include condition, confirmed specifications only, included accessories, and known defects or missing parts. If works is "unknown", state "Untested / sold as-is". If works is "no", state "Not working / for parts or repair". Never claim it works unless works is "yes". If identification is uncertain, avoid specific model claims.\nDo not invent details. Keep the description concise. Do not put the price in the description unless natural for the platform. keywords: 5-10 search keywords. category: that marketplace's category if identifiable, else null.` },
+- Vinted / Mercari / Poshmark: buyer pays shipping via the platform label.\n- Vinted / Poshmark / Mercari: brand, size, material, measurements if known; concise.\n${Array.isArray(members) ? '- This is a LOT: the title says "Lot of N ..." and the description lists each item with its condition.\n' : ''}Include condition, confirmed specifications only, included accessories, and known defects or missing parts. Owner-confirmed facts (owner_condition, works, notes) override the AI identification. If owner_condition is "New — factory sealed": say new, factory sealed, unopened; never write untested, as-is, or anything about checking or missing contents. Otherwise, for items that can work or fail: if works is "unknown", state "Untested / sold as-is"; if works is "no", state "Not working / for parts or repair". Never claim it works unless works is "yes". For items that can't work or fail (clothing, books, decor…), say nothing about testing. If identification is uncertain, avoid specific model claims.\nDo not invent details. Keep the description concise. Do not put the price in the description unless natural for the platform. keywords: 5-10 search keywords. category: that marketplace's category if identifiable, else null.` },
       { role: 'user', content: `Listing details: ${JSON.stringify(context)}` }
     ],
     text: { format: { type: 'json_schema', name: 'listing', strict: true, schema: LISTING_SCHEMA } }
