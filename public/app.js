@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.0.1';
+const APP_VERSION = '2.1.1';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -29,29 +29,38 @@ const VERDICT = {
   blue: { cls: 'v-blue', icon: '🔵', label: 'NEEDS MORE RESEARCH' }
 };
 const CATS = [
-  ['active', 'All active'], ['processing', 'Processing'], ['awaiting', 'Awaiting decision'], ['needs_info', 'Needs more info'],
-  ['bundle', 'Worth bundling'], ['todo', 'To do'], ['ready', 'Ready to sell'], ['listed', 'Listed'], ['overdue', '⏰ Price drop due'],
-  ['trash', 'Trash / Donate'], ['keep', 'Keep'], ['archived', 'Archived'], ['sold', 'Sold']
+  ['active', 'To deal with'], ['processing', 'Processing'], ['awaiting', 'Awaiting decision'], ['needs_info', 'Needs more photos'],
+  ['bundle', 'Worth bundling'], ['sell', 'Selling'], ['listed', 'Listed'], ['overdue', '⏰ Price drop due'],
+  ['donate', 'To donate'], ['trash', 'To trash'], ['kept', 'Kept'], ['donated', 'Donated'], ['discarded', 'Discarded'],
+  ['sold', 'Sold'], ['archived', 'Archived'], ['all', 'Everything']
 ];
-const CAT_LABEL = Object.fromEntries(CATS.concat([['researching', 'Processing'], ['in_bundle', 'In a lot']]));
+const CAT_LABEL = Object.fromEntries(CATS.concat([['researching', 'Processing'], ['in_bundle', 'In a lot'], ['ready', 'Selling'], ['keep', 'Kept']]));
 const MKT = {
   ebay: { name: 'eBay', ships: true }, facebook: { name: 'Facebook Marketplace', ships: false }, vinted: { name: 'Vinted', ships: true },
   mercari: { name: 'Mercari', ships: true }, poshmark: { name: 'Poshmark', ships: true }, craigslist: { name: 'Craigslist', ships: false }, offerup: { name: 'OfferUp', ships: false }
 };
 const mktKey = (name) => { const n = String(name || '').toLowerCase(); return Object.keys(MKT).find((k) => n.includes(k === 'facebook' ? 'facebook' : k)) || null; };
-const isActive = (it) => !it.archived && it.cat !== 'in_bundle' && it.cat !== 'sold';
-// Which filter an item belongs to (an item can match several).
+const isDonate = (it) => it.status === 'trash' && it.trash_kind === 'donate';
+// "Active" = still needs a decision or a physical action. Kept, sold, completed and archived items are done.
+const isActive = (it) => !it.archived && it.cat !== 'in_bundle' && !['sold', 'keep'].includes(it.status) && !(it.status === 'trash' && it.done);
 function inFilter(it, f) {
   switch (f) {
+    case 'all': return it.cat !== 'in_bundle';
     case 'active': return isActive(it);
     case 'processing': return isActive(it) && it.status === 'new' && (['queued', 'running', 'budget', 'failed'].includes(it.research_state));
-    case 'todo': return isActive(it) && ['ready', 'trash', 'keep'].includes(it.status);
+    case 'sell': return isActive(it) && it.status === 'ready';
     case 'overdue': return isOverdue(it);
-    case 'archived': return it.archived && it.cat !== 'sold' && it.cat !== 'in_bundle';
+    case 'donate': return isActive(it) && isDonate(it);
+    case 'trash': return isActive(it) && it.status === 'trash' && !isDonate(it);
+    case 'kept': return it.status === 'keep' && it.cat !== 'in_bundle';
+    case 'donated': return isDonate(it) && it.done && it.cat !== 'in_bundle' && (!donYear || (it.donated_on || '').startsWith(donYear));
+    case 'discarded': return it.status === 'trash' && !isDonate(it) && it.done && it.cat !== 'in_bundle';
     case 'sold': return it.cat === 'sold';
+    case 'archived': return it.archived && it.status !== 'sold' && it.status !== 'keep' && !(it.status === 'trash' && it.done) && it.cat !== 'in_bundle';
     default: return isActive(it) && it.cat === f;
   }
 }
+let donYear = ''; // year filter for Donated
 const MARKET_HOME = { ebay: 'https://www.ebay.com/mys/active', facebook: 'https://www.facebook.com/marketplace/you/selling', vinted: 'https://www.vinted.com/member/items', mercari: 'https://www.mercari.com/mypage/listings/', poshmark: 'https://poshmark.com/closet', craigslist: 'https://accounts.craigslist.org/login/home', offerup: 'https://offerup.com/' };
 const CONDITIONS = ['New', 'Like new', 'Good', 'Fair', 'Poor', 'Untested', 'For parts'];
 const MARKET_URLS = [
@@ -116,17 +125,35 @@ async function flushOutbox() {
     pending = items;
     for (const e of items) {
       try {
-        const q = new URLSearchParams();
-        if (e.create) q.set('create', '1');
-        if (e.purpose) q.set('purpose', e.purpose);
-        if (e.batch) q.set('batch', '1');
-        const r = await fetch(`/api/items/${e.itemId}/photos/${e.photoId}?${q}`, {
-          method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/jpeg' }, body: e.blob
-        });
+        let r;
+        if (e.type === 'release' || e.type === 'intent') {
+          // Sent through the same queue, after the item's photos, so the server never
+          // identifies a half-photographed item or applies Sell to the wrong item.
+          r = await fetch(`/api/items/${e.itemId}/${e.type}`, {
+            method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify(e.type === 'intent' ? { sell: !!e.sell } : {})
+          });
+        } else {
+          const q = new URLSearchParams();
+          if (e.create) q.set('create', '1');
+          if (e.purpose) q.set('purpose', e.purpose);
+          if (e.batch) q.set('batch', '1');
+          if (e.sell) q.set('sell', '1');
+          if (e.gen) q.set('gen', String(e.gen));
+          r = await fetch(`/api/items/${e.itemId}/photos/${e.photoId}?${q}`, {
+            method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/jpeg' }, body: e.blob
+          });
+        }
         if (r.status === 401) { renderLogin(); return; }
         const data = await r.json().catch(() => ({}));
         if (!r.ok) {
-          if (r.status === 507 || r.status === 413) { toast(data.error || 'Upload refused'); await idb.del(e.photoId); }
+          // Permanently invalid (item deleted, photo from before a reset, refused): drop it.
+          if ([404, 410, 413, 507].includes(r.status)) {
+            if (r.status === 507 || r.status === 413) toast(data.error || 'Upload refused');
+            await idb.del(e.photoId);
+            continue;
+          }
+          if (r.status === 409) break; // reset in progress: try again later, keep the order
           continue;
         }
         await idb.del(e.photoId);
@@ -169,26 +196,56 @@ async function openBatchCamera() {
   const el = document.createElement('div');
   el.className = 'cam';
   el.innerHTML = `<video playsinline autoplay muted></video><div class="flash"></div>
-    <div class="camtop"><span id="camCount">0 items this session</span><button class="camclose" data-act="camclose">Done</button></div>
+    <div class="camtop"><span id="camCount">Ready</span><button class="camclose" data-act="camclose">Done</button></div>
     <div class="cambar">
-      <button class="camsame" data-act="camsame" disabled>+ Same<br>item</button>
-      <button class="shutter" data-act="shutter" aria-label="Take photo of a new item"></button>
-      <div class="camthumb"></div>
-    </div>
-    <div class="camhint">Tap the big button for each NEW item. Use "+ Same item" for an extra photo (label, model number) of the item you just shot.</div>`;
+      <button class="camsame" data-act="camsame" disabled>+ Add<br>photo</button>
+      <div class="shutwrap"><button class="shutter" data-act="shutter" aria-label="New item"></button><div class="shutlabel">New item</div></div>
+      <button class="camsell" data-act="camsell" disabled aria-pressed="false">💵 Sell</button>
+    </div>`;
   document.body.appendChild(el);
   const video = el.querySelector('video');
   video.srcObject = stream;
   const track = stream.getVideoTracks()[0];
   let imageCapture = null;
   try { if (window.ImageCapture) imageCapture = new ImageCapture(track); } catch (e) { imageCapture = null; }
-  cam = { el, stream, video, imageCapture, count: 0, lastItem: null, busy: false };
+  cam = { el, stream, video, imageCapture, count: 0, lastItem: null, lastPhotos: 0, sell: false, busy: false };
+  document.addEventListener('visibilitychange', camHidden);
 }
 
-async function camShot(same) {
-  if (!cam || cam.busy) return;
-  cam.busy = true;
+// The item being photographed is "released" (identified with all its photos) when the next
+// item starts, Done is tapped, the camera closes or the app goes to the background.
+async function camRelease() {
+  if (!cam || !cam.lastItem) return;
+  await idb.put({ photoId: 'release-' + cam.lastItem, type: 'release', itemId: cam.lastItem, ts: Date.now() });
+}
+function camHidden() { if (document.visibilityState === 'hidden' && cam && cam.lastItem) camRelease().then(flushOutbox); }
+
+function camUpdate(msg) {
+  if (!cam) return;
+  cam.el.querySelector('#camCount').textContent = msg || (cam.lastItem
+    ? `Item ${cam.count} · ${cam.lastPhotos} photo${cam.lastPhotos === 1 ? '' : 's'}${cam.sell ? ' · SELL' : ''}`
+    : 'Ready');
+  const sb = cam.el.querySelector('.camsell');
+  sb.disabled = !cam.lastItem;
+  sb.classList.toggle('on', !!cam.sell);
+  sb.setAttribute('aria-pressed', cam.sell ? 'true' : 'false');
+  cam.el.querySelector('.camsame').disabled = !cam.lastItem;
+}
+
+// Taps are queued, never ignored: a quick second tap while the previous photo is still being
+// saved is processed right after it, in order.
+function camShot(same) {
+  if (!cam) return;
   const f = cam.el.querySelector('.flash'); f.classList.add('on'); setTimeout(() => f.classList.remove('on'), 120);
+  const c = cam;
+  if (!same) { c.sell = false; const sb = c.el.querySelector('.camsell'); sb.classList.remove('on'); sb.setAttribute('aria-pressed', 'false'); } // Sell never carries over, shown at once
+  c.chain = (c.chain || Promise.resolve()).then(() => (cam === c ? camShotNow(same) : null));
+  return c.chain;
+}
+
+async function camShotNow(same) {
+  if (!cam) return;
+  cam.busy = true;
   try {
     let blob = null;
     if (cam.imageCapture) blob = await cam.imageCapture.takePhoto().catch(() => null);
@@ -199,24 +256,44 @@ async function camShot(same) {
     }
     const small = await compress(blob);
     const newItem = !(same && cam.lastItem);
+    if (newItem) {
+      await camRelease();          // finish the previous item first
+      cam.sell = false;            // the Sell toggle never carries over to the next item
+    }
     const itemId = newItem ? uuid() : cam.lastItem;
-    await idb.put({ photoId: uuid(), itemId, create: newItem, batch: true, blob: small, ts: Date.now() });
-    if (newItem) { cam.count++; cam.lastItem = itemId; lastScanned = itemId; }
-    cam.el.querySelector('#camCount').textContent = `${cam.count} item${cam.count === 1 ? '' : 's'} this session${newItem ? '' : ' · photo added'}`;
-    cam.el.querySelector('.camsame').disabled = false;
-    cam.el.querySelector('.camthumb').style.backgroundImage = `url(${URL.createObjectURL(small)})`;
+    await idb.put({ photoId: uuid(), itemId, create: newItem, batch: true, gen: S && S.gen, blob: small, ts: Date.now() });
+    if (newItem) { cam.count++; cam.lastItem = itemId; cam.lastPhotos = 1; lastScanned = itemId; } else cam.lastPhotos++;
+    cam.el.querySelector('.camthumb') && (cam.el.querySelector('.camthumb').style.backgroundImage = `url(${URL.createObjectURL(small)})`);
+    camUpdate();
     pending = await idb.all();
     flushOutbox();
   } catch (e) { toast('Photo failed: ' + e.message); }
   cam.busy = false;
 }
 
-function closeBatchCamera() {
+// Sell applies to the item currently being photographed only; tapping again undoes it.
+// The latest choice is queued after the item's photos (one queue entry per item, replaced on each tap).
+async function camToggleSell() {
   if (!cam) return;
+  await cam.chain;
+  if (!cam || !cam.lastItem) return;
+  cam.sell = !cam.sell;
+  camUpdate();
+  await idb.put({ photoId: 'intent-' + cam.lastItem, type: 'intent', itemId: cam.lastItem, sell: cam.sell, ts: Date.now() });
+  flushOutbox();
+}
+
+async function closeBatchCamera() {
+  if (!cam) return;
+  await cam.chain;
+  await camRelease();
+  document.removeEventListener('visibilitychange', camHidden);
   cam.stream.getTracks().forEach((t) => t.stop());
   cam.el.remove();
   const n = cam.count; cam = null;
   if (n) toast(`${n} item${n === 1 ? '' : 's'} saved. They are being identified in the background.`);
+  pending = await idb.all();
+  flushOutbox();
   render();
 }
 
@@ -234,7 +311,7 @@ async function handleFiles(files) {
   for (const f of files) {
     const blob = await compress(f);
     const itemId = target ? target.itemId : uuid();
-    await idb.put({ photoId: uuid(), itemId, create: !target, purpose: target ? target.purpose : null, blob, ts: Date.now() });
+    await idb.put({ photoId: uuid(), itemId, create: !target, purpose: target ? target.purpose : null, gen: S && S.gen, blob, ts: Date.now() });
     if (!target) lastScanned = itemId;
   }
   toast(target ? 'Photo added' : files.length > 1 ? `${files.length} items saved` : 'Saved. Identifying…');
@@ -312,6 +389,7 @@ function render() {
   if (m) return renderItem(m[1]);
   if (h.startsWith('#/items')) return renderItems();
   if (h.startsWith('#/print')) return renderPrint();
+  if (h.startsWith('#/progress')) return renderProgress();
   if (h.startsWith('#/settings')) return renderSettings();
   return renderScan();
 }
@@ -340,7 +418,8 @@ function renderLogin() {
 function banners() {
   if (!S) return '';
   let out = '';
-  if ((S.schema_version || 1) < 2) out += `<div class="banner bad">JunkSort is being updated. Close the app and reopen it in a few minutes.</div>`;
+  if ((S.schema_version || 1) < 3) out += `<div class="banner bad">JunkSort is being updated. Close the app and reopen it in a few minutes.</div>`;
+  if (S.reset_state) out += `<div class="banner bad">An inventory reset didn't finish. <button class="chip" data-act="resetcontinue">Finish reset</button></div>`;
   if (!S.ai_ready) out += `<div class="banner bad">AI is not connected yet: the OPENAI_API_KEY secret is missing in Cloudflare. Photos still save.</div>`;
   const b = S.budget;
   if (b && b.remaining <= 0.05) out += `<div class="banner bad">Monthly AI budget used up (${money(b.spent)} of ${money(b.limit)}). Items still save and will be researched next month or if you raise the limit in Settings.</div>`;
@@ -353,7 +432,9 @@ function banners() {
 
 function rowHTML(it) {
   const img = it.photo ? `<img loading="lazy" src="${photoSrc(it.photo)}" alt="">` : `<div class="ph">${it.kind === 'bundle' ? '📦' : '📷'}</div>`;
-  let line = researchLine(it) || (it.cat ? esc(CAT_LABEL[it.cat] || '') : '');
+  const st = it.status === 'trash' ? (isDonate(it) ? (it.done ? 'Donated' : 'To donate') : (it.done ? 'Discarded' : 'To trash'))
+    : it.status === 'keep' ? 'Kept' : (CAT_LABEL[it.cat] || '');
+  let line = researchLine(it) || esc(st);
   if (it.kind === 'bundle') line = `📦 Lot of ${(it.members || []).length} · ${line}`;
   if (it.listed_on && it.listed_on.length && it.status === 'listed') line += ' · on ' + it.listed_on.map((k) => (MKT[k] || {}).name || k).join(', ');
   const sel = selectMode ? `<span class="selbox${selected.has(it.id) ? ' on' : ''}">${selected.has(it.id) ? '✓' : ''}</span>` : '';
@@ -383,57 +464,69 @@ function queueCounts() {
   return c;
 }
 
+function sellingPhotosToExport() {
+  let n = 0;
+  for (const it of (S ? S.items : [])) if (isActive(it) && ['ready', 'listed'].includes(it.status) && (it.identified || it.kind === 'bundle')) n += it.unexported || 0;
+  return n;
+}
+
 function renderScan() {
   setTab('scan');
   const items = S ? S.items : [];
   const latest = lastScanned ? items.find((i) => i.id === lastScanned) : null;
-  const recent = items.filter((i) => i.id !== lastScanned && isActive(i)).slice(0, 8);
   const q = queueCounts();
   const up = new Set(pending.filter((p) => p.create).map((p) => p.itemId)).size;
   const chip = (n, label, f, cls = '') => (n ? `<a class="chip qchip ${cls}" href="#/items" data-act="gofilter" data-f="${f}"><b>${n}</b> ${label}</a>` : '');
   const anyQ = up || q.identifying || q.researching || q.review || q.needs || q.failed || q.budget;
+  const exp = sellingPhotosToExport();
   view.innerHTML = `
     ${banners()}
     <button class="scanbtn" data-act="scan"><span class="big">📷</span>SCAN ITEMS</button>
     <div class="row"><button class="linkbtn" data-act="gallery">from gallery</button><button class="linkbtn" data-act="phonecam">${S && S.settings.camera === 'phone' ? 'batch camera' : 'phone camera app'}</button></div>
-    ${anyQ ? `<div class="card"><b>Queue</b><div class="chips">
+    ${anyQ ? `<div class="chips">
       ${up ? `<span class="chip qchip"><b>${up}</b> uploading</span>` : ''}
-      ${chip(q.identifying, 'identifying', 'processing')}${chip(q.researching, 'researching', 'processing')}
-      ${chip(q.review, 'ready to review', 'awaiting', 'on')}${chip(q.needs, 'need more photos', 'needs_info')}
+      ${chip(q.identifying, 'identifying', 'processing')}${chip(q.researching, 'pricing', 'processing')}
+      ${chip(q.review, 'ready to review', 'awaiting', 'on')}${chip(q.needs, 'need photos', 'needs_info')}
       ${chip(q.failed, 'failed: retry', 'processing', 'warnchip')}${chip(q.budget, 'waiting for budget', 'processing')}
-    </div><div class="muted small">Keep scanning; everything is processed in the background, even if you close the app.</div></div>` : ''}
+    </div>` : ''}
+    <div class="row scanlinks">
+      <a class="btn" href="#/progress">📈 Progress</a>
+      ${exp ? `<button class="primary" data-act="exportnew">📁 Export ${exp} selling photo${exp === 1 ? '' : 's'}</button>` : ''}
+    </div>
     <div id="latest">${latest && !latest.bundle_id ? latestCard(latest) : ''}</div>
-    ${recent.length ? `<h2>Recent</h2><div class="list">${recent.map(rowHTML).join('')}</div>` : (!latest && !pending.length ? '<p class="muted">Tap SCAN ITEMS and photograph your items one after another. JunkSort numbers and saves each one instantly and identifies them in the background. Review them whenever you are ready.</p>' : '')}
+    ${!latest && !pending.length && !items.length ? '<p class="muted">Tap SCAN ITEMS and photograph your things one after another. Decide later, or right away.</p>' : ''}
   `;
 }
 
 function latestCard(it) {
-  const working = ['queued', 'running'].includes(it.research_state);
   return `<div class="card">
-    <div class="row" style="align-items:center">
-      ${it.photo ? `<img src="${photoSrc(it.photo)}" style="flex:none;width:96px;height:96px;object-fit:cover;border-radius:12px" alt="">` : ''}
+    <a class="row" style="align-items:center;text-decoration:none;color:inherit" href="#/item/${it.id}">
+      ${it.photo ? `<img src="${photoSrc(it.photo)}" style="flex:none;width:84px;height:84px;object-fit:cover;border-radius:12px" alt="">` : ''}
       <div><div class="num">${pad(it.num)} ${it.is_test ? '<span class="badge test">TEST</span>' : ''}</div><div class="big-title">${esc(it.title)}</div>
-      <div class="muted small">${researchLine(it)}</div></div>
-    </div>
-    ${verdictBadge(it.verdict)}
-    ${it.low != null || it.high != null ? `<div class="prices">
-      <div><small>${it.preliminary ? 'Preliminary estimate' : 'Estimated value'}</small><b>${range(it.low, it.high)}</b></div>
-      <div><small>Best place</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div></div>` : ''}
+      <div class="muted small">${researchLine(it) || summaryLine(it)}</div></div>
+    </a>
     ${decideButtons(it)}
-    <div class="row"><a class="btn" href="#/item/${it.id}">Details${working ? ' (updating)' : ''}</a><button data-act="addphoto" data-id="${it.id}">📷 Add photos</button></div>
   </div>`;
+}
+
+// One short line: value, where to sell, verdict. Details live further down, collapsed.
+function summaryLine(it) {
+  if (it.low == null && it.high == null) return it.verdict && VERDICT[it.verdict] ? `${VERDICT[it.verdict].icon} ${VERDICT[it.verdict].label}` : '';
+  return `${it.verdict && VERDICT[it.verdict] ? VERDICT[it.verdict].icon + ' ' : ''}${range(it.low, it.high)}${it.platform ? ' · ' + esc(shortPlatform(it.platform).replace('FACEBOOK', 'Facebook').replace('EBAY', 'eBay')) : ''}${it.net != null ? ` · ~${money(it.net)} to you` : ''}`;
 }
 
 function decideButtons(it) {
   if (it.bundle_id) {
-    return `<div class="banner info">📦 This item is part of a lot${it.bundle ? ` (${pad(it.bundle.num)})` : ''}. Sell, keep or split it from the lot's page so it is never sold or counted twice.
+    return `<div class="banner info">📦 This item is part of a lot${it.bundle ? ` (${pad(it.bundle.num)})` : ''}. Decide from the lot's page so nothing is sold or counted twice.
       ${it.bundle ? `<a class="btn full" style="margin-top:8px" href="#/item/${it.bundle.id}">Open the lot</a>` : ''}</div>`;
   }
-  const on = (s) => (it.status === s ? ' on' : '');
-  return `<div class="decide">
-    <button class="d-trash${on('trash')}" data-act="decide" data-st="trash" data-id="${it.id}"><span class="ic">🗑️</span>TRASH /<br>DONATE</button>
-    <button class="d-sell${on('ready') || on('listed') || on('sold')}" data-act="decide" data-st="ready" data-id="${it.id}"><span class="ic">💵</span>SELL</button>
-    <button class="d-keep${on('keep')}" data-act="decide" data-st="keep" data-id="${it.id}"><span class="ic">🏠</span>KEEP</button>
+  const on = (x) => (x ? ' on' : '');
+  const don = isDonate(it), tr = it.status === 'trash' && !don;
+  return `<div class="grid4">
+    <button class="d-sell${on(['ready', 'listed', 'sold'].includes(it.status))}" data-act="decide" data-st="ready" data-id="${it.id}"><span class="ic">💵</span>SELL</button>
+    <button class="d-keep${on(it.status === 'keep')}" data-act="decide" data-st="keep" data-id="${it.id}"><span class="ic">🏠</span>KEEP</button>
+    <button class="d-donate${on(don)}" data-act="decide" data-st="donate" data-id="${it.id}"><span class="ic">🎁</span>DONATE</button>
+    <button class="d-trash${on(tr)}" data-act="decide" data-st="trash" data-id="${it.id}"><span class="ic">🗑️</span>TRASH</button>
   </div>`;
 }
 
@@ -460,24 +553,18 @@ function renderItems() {
   const counts = {};
   for (const [k] of CATS) counts[k] = items.filter((it) => inFilter(it, k)).length;
   const shown = filteredItems();
-  if (S && !S.totals) computeTotals();
-  const t = S ? S.totals : { ready: 0, potential: 0, received: 0, researching: 0 };
+  const years = [...new Set(items.filter((it) => isDonate(it) && it.done && it.donated_on).map((it) => it.donated_on.slice(0, 4)))].sort().reverse();
   view.innerHTML = `
-    <h1>My Items</h1>
-    <div class="totals">
-      <div><b>${t.ready}</b><small>Ready to sell</small></div>
-      <div><b>${money(t.potential)}</b><small>Estimated potential (net)</small></div>
-      <div><b>${money(t.received)}</b><small>Money received</small></div>
-      <div><b>${t.researching}</b><small>Awaiting research</small></div>
-    </div>
-    <div style="margin-top:12px"><input id="q" type="search" placeholder="Search name, model or #number" value="${esc(query)}"></div>
+    <div class="row" style="align-items:center"><h1 style="flex:1">My Items</h1><a class="smallbtn btn" href="#/progress" style="flex:none">📈 Progress</a></div>
+    <input id="q" type="search" placeholder="Search name, model or #number" value="${esc(query)}">
     <div class="chips hscroll">${CATS.filter(([k]) => k === 'active' || k === filter || counts[k]).map(([k, l]) => `<button class="chip${filter === k ? ' on' : ''}" data-act="filter" data-f="${k}">${l} ${counts[k] || 0}</button>`).join('')}</div>
+    ${filter === 'donated' && years.length ? `<div class="chips">${['', ...years].map((y) => `<button class="chip${donYear === y ? ' on' : ''}" data-act="donyear" data-y="${y}">${y || 'All years'}</button>`).join('')}</div>` : ''}
     <div class="row toolbar">
       <select id="sortSel" aria-label="Sort">
         ${[['newest', 'Newest first'], ['oldest', 'Oldest first'], ['number', 'Item number'], ['high', 'Highest value'], ['low', 'Lowest value']].map(([k, l]) => `<option value="${k}"${sortBy === k ? ' selected' : ''}>${l}</option>`).join('')}
       </select>
       <button class="smallbtn" data-act="selectmode">${selectMode ? 'Cancel' : 'Select'}</button>
-      <button class="smallbtn" data-act="listmenu">⋯ Print / export</button>
+      <button class="smallbtn" data-act="listmenu">⋯</button>
     </div>
     ${selectMode ? `<div class="row" style="margin:6px 0"><button class="smallbtn" data-act="selectall">Select all ${shown.length}</button><button class="smallbtn" data-act="selectnone">Clear</button></div>` : ''}
     <div class="list">${shown.map(rowHTML).join('') || '<p class="muted">Nothing here.</p>'}</div>
@@ -488,13 +575,18 @@ function renderItems() {
 }
 
 function bulkBar() {
-  const n = selected.size;
+  const n = selected.size, dis = n ? '' : 'disabled';
   return `<div class="bulkbar"><div class="muted small">${n} selected</div><div class="bulkbtns">
-    <button data-act="bulk" data-a="done" ${n ? '' : 'disabled'}>✅ Done</button>
-    <button data-act="bulk" data-a="archive" ${n ? '' : 'disabled'}>🗄️ Archive</button>
-    <button data-act="bulk" data-a="restore" ${n ? '' : 'disabled'}>↩️ Restore</button>
+    <button data-act="bulkdecide" data-st="ready" ${dis}>💵 Sell</button>
+    <button data-act="bulkdecide" data-st="keep" ${dis}>🏠 Keep</button>
+    <button data-act="bulkdecide" data-st="donate" ${dis}>🎁 Donate</button>
+    <button data-act="bulkdecide" data-st="trash" ${dis}>🗑️ Trash</button>
+    <button data-act="bulkdone" ${dis}>✅ Donated / discarded</button>
     <button data-act="makelot" ${n >= 2 ? '' : 'disabled'}>📦 Make lot</button>
-    <button data-act="exportsel" ${n ? '' : 'disabled'}>📁 Photos</button>
+    <button data-act="exportsel" ${dis}>📁 Photos</button>
+    <button data-act="bulk" data-a="archive" ${dis}>🗄️ Archive</button>
+    <button data-act="bulk" data-a="restore" ${dis}>↩️ Restore</button>
+    <button data-act="bulkdelete" ${dis} style="color:var(--red)">Delete</button>
   </div></div>`;
 }
 
@@ -511,85 +603,107 @@ async function renderItem(id) {
   const photos = it.photo_list || [];
   const plan = dropPlan(it);
   const needs = (idr.needs_photos || []);
-  const est = val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)';
   const lot = it.kind === 'bundle';
   const working = ['queued', 'running'].includes(it.research_state);
   const anyListingStale = Object.values(it.listings || {}).some((l) => l.stale && l.title);
-  const showListings = ['ready', 'listed', 'sold'].includes(it.status) || Object.values(it.listings || {}).some((l) => l.title);
+  const selling = ['ready', 'listed', 'sold'].includes(it.status);
+  const showListings = !it.bundle_id && (selling || Object.values(it.listings || {}).some((l) => l.title));
+  const showWorks = it.has_function !== false;
 
   view.innerHTML = `
     <div class="row" style="align-items:center"><a href="#/items" class="linkbtn" style="flex:none">‹ Back</a><div class="right num">${pad(it.num)} ${it.is_test ? '<span class="badge test">TEST</span>' : ''} ${it.archived ? '<span class="badge">ARCHIVED</span>' : ''}</div></div>
     ${photos.length ? `<img class="hero" src="${photoSrc(photos[0].id)}" data-act="view" data-pid="${photos[0].id}" alt="">` : ''}
-    <div class="strip">${photos.map((p, i) => `<div class="thumb${i === 0 ? ' sel' : ''}"><img src="${photoSrc(p.id)}" data-act="${p.own === false ? 'view' : 'photomenu'}" data-pid="${p.id}" data-i="${i}" alt="">${p.from_num ? `<span class="thumbnum">${pad(p.from_num)}</span>` : ''}</div>`).join('')}</div>
-    <button class="primary full" data-act="addphoto" data-id="${it.id}">📷 ADD MORE PHOTOS</button>
-    <div class="row"><button class="linkbtn" data-act="addgallery" data-id="${it.id}">add from gallery</button></div>
+    ${photos.length > 1 ? `<div class="strip">${photos.map((p, i) => `<div class="thumb${i === 0 ? ' sel' : ''}"><img src="${photoSrc(p.id)}" data-act="${p.own === false ? 'view' : 'photomenu'}" data-pid="${p.id}" data-i="${i}" alt="">${p.from_num ? `<span class="thumbnum">${pad(p.from_num)}</span>` : ''}</div>`).join('')}</div>` : ''}
 
     <div class="big-title" data-act="rename" style="cursor:pointer">${esc(it.title)} <span class="muted small">✏️</span></div>
     ${idr.brand || idr.model_number ? `<div class="muted small">${esc([idr.brand, idr.model, idr.model_number && ('Model ' + idr.model_number), idr.approx_age].filter(Boolean).join(' · '))}</div>` : ''}
-    ${idr.title && idr.title !== it.title ? `<div class="muted small">${esc(idr.title)}</div>` : ''}
-    <div class="muted small" style="margin-top:4px">${researchLine(it)} ${it.research_state === 'failed' ? `<button class="chip" data-act="run" data-kind="${it.ai_id || lot ? 'research' : 'identify'}">Retry</button>` : ''}</div>
+    ${researchLine(it) ? `<div class="muted small" style="margin-top:4px">${researchLine(it)} ${it.research_state === 'failed' ? `<button class="chip" data-act="run" data-kind="${it.ai_id || lot ? 'research' : 'identify'}">Retry</button>` : ''}</div>` : ''}
 
-    ${needs.length ? `<div class="needs"><b>📸 The AI needs more photos to be sure:</b><ul>${needs.map((n) => `<li><b>${esc(n.what)}</b> <span class="muted small">${esc(n.why)}</span></li>`).join('')}</ul>
+    ${needs.length && it.needs_info ? `<div class="needs"><b>📸 The AI needs more photos:</b><ul>${needs.map((n) => `<li><b>${esc(n.what)}</b></li>`).join('')}</ul>
       <button class="primary full" data-act="addphoto" data-id="${it.id}">📷 Take these photos</button></div>` : ''}
 
-    ${lot ? lotSection(it) : ''}
-    ${verdictBadge(it.verdict)}
-    ${(it.val_stale || anyListingStale) && !working ? `<div class="banner warn">You changed details since the price${anyListingStale ? ' and listing were' : ' was'} worked out.
-      <button class="chip" data-act="run" data-kind="refresh">🔄 Update price${anyListingStale ? ' &amp; listing' : ''}</button></div>` : ''}
-    ${it.val_stale && working ? '<div class="banner info">Updating prices for your latest changes…</div>' : ''}
-
-    ${(it.low != null || it.high != null) ? `<div class="muted small">${est}</div>
-    <div class="prices">
-      <div><small>Estimated value</small><b>${range(it.low, it.high)}</b></div>
-      <div><small>${it.chosen_platform ? 'Your marketplace' : 'Best marketplace'}</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div>
-      ${mo ? `<div><small>Quick sale</small><b>${money(mo.quick_sale)}</b></div>
-      <div><small>List for</small><b>${money(it.ask_price || mo.list_price)}</b></div>
-      <div><small>Lowest offer to accept</small><b>${money(mo.min_offer)}</b></div>
-      <div><small>Est. net to you</small><b>${money(mo.net)}</b></div>` : `
-      <div><small>Ship it?</small><b>${idr.ship_recommended ? 'Maybe' : 'Local pickup'}</b></div>
-      <div><small>Confidence</small><b style="font-size:16px">${esc(idr.value_confidence || '—')}</b></div>`}
-    </div>
-    <p>${esc(val ? val.explanation : idr.summary || '')}</p>
-    ${(val && val.sell_mode === 'bundle') || it.bundle_hint ? '<div class="banner info">💡 Worth bundling: likely to sell better as a lot with similar items (see below).</div>' : ''}
-    ${(val ? val.donate_suggestion : idr.donate_ok) && it.verdict === 'red' && !it.bundle_hint ? '<div class="banner info">Still usable? Consider donating it.</div>' : ''}` : ''}
-
-    ${val && val.comparison ? comparisonCard(it) : (val || (it.identified && !lot) ? `<button class="full" data-act="run" data-kind="research" style="margin:8px 0">📊 Compare marketplaces (one AI request, a few cents)</button>` : '')}
+    ${(it.low != null || it.high != null || it.verdict) ? `<div class="summary">${verdictBadge(it.verdict, true)}
+      ${it.low != null || it.high != null ? `<div class="sumline"><b>${range(it.low, it.high)}</b>${it.platform ? ` · ${esc(it.platform)}` : ''}${it.net != null ? ` · <b>~${money(it.net)}</b> to you (est.)` : ''}</div>` : ''}
+      ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
 
     ${decideButtons(it)}
-    ${!it.bundle_id && ['awaiting', 'researching', 'needs_info', 'bundle'].includes(it.cat) ? '<p class="muted small">No rush: you can leave it undecided and decide later from My Items.</p>' : ''}
-    ${it.status === 'trash' && !it.bundle_id ? `<div class="chips"><button class="chip${it.trash_kind === 'donate' ? ' on' : ''}" data-act="tk" data-k="donate">🎁 Donate</button><button class="chip${it.trash_kind === 'trash' ? ' on' : ''}" data-act="tk" data-k="trash">🗑️ Trash</button></div>` : ''}
     ${doneButtons(it)}
+    ${(it.val_stale || anyListingStale) && !working && selling ? `<div class="banner warn">Details changed since the price${anyListingStale ? ' and listing were' : ' was'} worked out.
+      <button class="chip" data-act="run" data-kind="refresh">🔄 Update price${anyListingStale ? ' &amp; listing' : ''}</button></div>` : ''}
+    ${!lot && !it.bundle_id && (it.bundle_hint || (val && val.sell_mode === 'bundle')) && it.status === 'new' ? '<div class="banner info">💡 Probably worth bundling with similar items (see "Bundle ideas").</div>' : ''}
 
-    ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length ? suggestSection(it) : ''}
+    ${lot ? lotSection(it) : ''}
+    ${showListings ? listingSection(it, plan) : ''}
 
-    ${!lot ? `<h2>Condition</h2>
-    <div class="chips">${CONDITIONS.map((c) => `<button class="chip${it.condition === c ? ' on' : ''}" data-act="cond" data-c="${c}">${c}</button>`).join('')}</div>
-    <div class="chips">
-      <button class="chip${it.works === 'yes' ? ' on' : ''}" data-act="works" data-w="yes">✅ I confirmed it works</button>
-      <button class="chip${it.works === 'unknown' ? ' on' : ''}" data-act="works" data-w="unknown">❔ Not tested</button>
-      <button class="chip${it.works === 'no' ? ' on' : ''}" data-act="works" data-w="no">❌ Doesn't work</button>
-    </div>` : ''}
-
-    ${showListings && !it.bundle_id ? listingSection(it, plan) : ''}
-
-    <div class="row" style="margin-top:12px"><button data-act="sharephotos">🖼️ Share photos</button><button data-act="savefolder">📁 Save photos to phone</button></div>
+    ${selling && !lot ? conditionBlock(it, showWorks, true) : ''}
 
     <details>
-      <summary>Research details &amp; sources</summary>
+      <summary>Prices &amp; marketplaces</summary>
+      ${(it.low != null || it.high != null) ? `<div class="muted small">${val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)'}</div>
+      <div class="prices">
+        <div><small>Estimated value</small><b>${range(it.low, it.high)}</b></div>
+        <div><small>${it.chosen_platform ? 'Your marketplace' : 'Best marketplace'}</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div>
+        ${mo ? `<div><small>Quick sale</small><b>${money(mo.quick_sale)}</b></div>
+        <div><small>List for</small><b>${money(it.ask_price || mo.list_price)}</b></div>
+        <div><small>Max realistic</small><b>${money(mo.range_high)}</b></div>
+        <div><small>Lowest offer to accept</small><b>${money(mo.min_offer)}</b></div>
+        <div><small>Est. net to you</small><b>${money(mo.net)}</b></div>` : ''}
+      </div>` : '<p class="muted small">No price yet.</p>'}
+      ${val && val.comparison ? comparisonCard(it) : (val || (it.identified && !lot) ? `<button class="full" data-act="run" data-kind="research" style="margin:8px 0">📊 Compare marketplaces (one AI request, a few cents)</button>` : '')}
+    </details>
+
+    ${!lot && !selling ? `<details><summary>Condition</summary>${conditionBlock(it, showWorks, false)}</details>` : ''}
+    ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length && ['new', 'ready'].includes(it.status) ? `<details><summary>Bundle ideas (${it.suggestions.length})</summary>${suggestSection(it)}</details>` : ''}
+
+    <details>
+      <summary>Photos (${photos.length})</summary>
+      <div class="stack">
+        <div class="row"><button data-act="addphoto" data-id="${it.id}">📷 Add photos</button><button data-act="addgallery" data-id="${it.id}">🖼️ From gallery</button></div>
+        <div class="row"><button data-act="exportitem">📁 Save to phone folder</button><button data-act="sharephotos">↗️ Share</button></div>
+        <div class="muted small">Photos stay inside JunkSort unless you save or share them.</div>
+      </div>
+    </details>
+
+    <details>
+      <summary>Research &amp; sources</summary>
       ${researchDetails(it)}
     </details>
 
     <details>
-      <summary>Notes, storage location &amp; more</summary>
+      <summary>Original price, notes &amp; more</summary>
+      ${!lot ? retailBlock(it) : ''}
       <label>Storage location (optional)</label><input id="loc" type="text" value="${esc(it.location || '')}" placeholder="e.g. Garage shelf 2">
       <label>Notes for the AI (optional)</label><textarea id="notes" placeholder="e.g. Has original box, small chip on lid">${esc(it.user_notes || '')}</textarea>
-      <button class="full" data-act="savenotes" style="margin-top:8px">Save notes</button>
+      <button class="full" data-act="savenotes" style="margin-top:8px">Save</button>
       <div class="row" style="margin-top:8px">${lot ? '' : '<button data-act="run" data-kind="identify">🔁 Re-identify</button>'}<button data-act="run" data-kind="research">🔎 Research again</button></div>
       <div class="row" style="margin-top:8px"><button data-act="setstatus" data-st="new">↩️ Undecide</button><button data-act="toggletest">${it.is_test ? 'Unmark test' : 'Mark as test'}</button></div>
-      <button class="full" data-act="archive" style="margin-top:8px">${it.archived ? '↩️ Restore to active' : '🗄️ Archive (hide from active)'}</button>
-      <button class="full" data-act="delete" style="margin-top:8px;color:var(--red)">${lot ? 'Delete lot (items are kept)' : 'Delete item'}</button>
+      <button class="full" data-act="archive" style="margin-top:8px">${it.archived ? '↩️ Restore to active' : '🗄️ Archive (hide from lists)'}</button>
       <p class="muted small">Scanned ${new Date(it.created_at).toLocaleDateString()} · AI cost so far ${money2(it.cost_total)}</p>
-    </details>`;
+    </details>
+
+    <button class="full deletebtn" data-act="delete">🗑 Delete ${lot ? 'lot' : 'item'} permanently</button>`;
+}
+
+function conditionBlock(it, showWorks, heading) {
+  return `${heading ? '<h2>Condition</h2>' : ''}
+    <div class="chips">${CONDITIONS.filter((c) => showWorks || !['Untested', 'For parts'].includes(c)).map((c) => `<button class="chip${it.condition === c ? ' on' : ''}" data-act="cond" data-c="${c}">${c}</button>`).join('')}</div>
+    ${showWorks ? `<div class="chips">
+      <button class="chip${it.works === 'yes' ? ' on' : ''}" data-act="works" data-w="yes">✅ Works</button>
+      <button class="chip${it.works === 'unknown' ? ' on' : ''}" data-act="works" data-w="unknown">❔ Not tested</button>
+      <button class="chip${it.works === 'no' ? ' on' : ''}" data-act="works" data-w="no">❌ Doesn't work</button>
+    </div>` : ''}`;
+}
+
+function retailBlock(it) {
+  const idr = it.ai_id || {};
+  const ai = idr.retail_low != null || idr.retail_high != null;
+  return `<div class="card" style="margin-top:0">
+    <b>Original retail price</b>
+    <div class="small">${ai ? `AI estimate of what it cost new: <b>${range(idr.retail_low, idr.retail_high)}</b>${idr.retail_basis ? ` <span class="muted">(${esc(idr.retail_basis)})</span>` : ''}` : '<span class="muted">AI estimate: unknown</span>'}</div>
+    <label>What you paid, if you know (optional)</label>
+    <input id="origp" type="number" inputmode="decimal" placeholder="e.g. 60" value="${it.original_price ?? ''}">
+    <div class="muted small">Used for the "original value cleared" figure on Progress. Your amount replaces the AI estimate. Not a current value or a donation value.</div>
+  </div>`;
 }
 
 function comparisonCard(it) {
@@ -620,11 +734,9 @@ function comparisonCard(it) {
 function money2c(n) { return n == null ? '—' : '$' + Number(n).toFixed(2); }
 
 function doneButtons(it) {
-  if (it.bundle_id || it.kind === 'bundle' && it.status !== 'trash' && it.status !== 'keep') return '';
-  if (it.status === 'trash') return it.done ? `<div class="banner info">✅ ${it.trash_kind === 'trash' ? 'Disposed of' : 'Donated'}. <button class="chip" data-act="undone">Undo</button></div>`
-    : `<button class="full" data-act="done">✅ Mark as ${it.trash_kind === 'trash' ? 'disposed of' : it.trash_kind === 'donate' ? 'donated' : 'donated / disposed of'}</button>`;
-  if (it.status === 'keep') return it.done ? `<div class="banner info">✅ Put away. <button class="chip" data-act="undone">Undo</button></div>` : `<button class="full" data-act="done">✅ Mark as put away</button>`;
-  return '';
+  if (it.bundle_id || it.status !== 'trash') return '';
+  if (it.done) return `<div class="banner info">✅ ${isDonate(it) ? `Donated${it.donated_on ? ' ' + esc(it.donated_on) : ''}${it.charity ? ' to ' + esc(it.charity) : ''}` : 'Discarded'}. <button class="chip" data-act="undone">Undo</button></div>`;
+  return isDonate(it) ? `<button class="full primary" data-act="markdonated">✅ Mark as donated</button>` : `<button class="full primary" data-act="markdiscarded">✅ Mark as discarded</button>`;
 }
 
 function suggestSection(it) {
@@ -817,7 +929,22 @@ function renderSettings() {
       <label><input id="s_test" type="checkbox"${s.testMode ? ' checked' : ''}> Test mode (mark new scans as TEST)</label>
       <button class="full" data-act="deltest">Delete all TEST items</button>
     </div>
+    <div class="card stack">
+      <b>Photo folder</b>
+      <div class="muted small">Selling photos are saved to Pictures/JunkSort/001 - Item name/ so the eBay and Facebook apps can pick them.</div>
+      <button class="full" data-act="folderpick">📁 Choose or change folder</button>
+    </div>
     <button class="full" data-act="logout">Lock this phone (log out)</button>
+    <details class="danger">
+      <summary>Reset inventory</summary>
+      <p class="small">Permanently deletes <b>every item</b>: photos stored in JunkSort, lots, listings, sales and donation records. Item numbers start again at #001.</p>
+      <p class="small">Kept: your settings, passcode, marketplace choices, minimum selling value, AI budget and spending history.</p>
+      <p class="small muted">Photos you already saved to your phone are not deleted. Rename the old Pictures/JunkSort folder (e.g. "JunkSort old") or delete it if you want a fresh start; JunkSort never overwrites files either way. Restoring an older backup later would bring the old items back.</p>
+      <button class="full" data-act="backup">⬇️ Download a backup first</button>
+      <label>Type RESET to confirm</label><input id="resetword" type="text" autocomplete="off" autocapitalize="characters">
+      <button class="full dangerbtn" data-act="resetgo" style="margin-top:8px">Reset inventory</button>
+      <div id="resetmsg" class="muted small"></div>
+    </details>
     <p class="muted small">JunkSort ${APP_VERSION} · data format v${S.schema_version}</p>`;
 }
 
@@ -839,32 +966,113 @@ function disposalRisk(it) {
   return null;
 }
 
-async function decide(id, st) {
-  if (st === 'trash') {
-    const it = (current && current.id === id) ? current : S.items.find((i) => i.id === id);
+const DECIDE = { ready: { status: 'ready' }, keep: { status: 'keep' }, donate: { status: 'trash', trash_kind: 'donate' }, trash: { status: 'trash', trash_kind: 'trash' } };
+const DECIDE_LABEL = { ready: 'SELL', keep: 'KEEP', donate: 'DONATE', trash: 'TRASH' };
+
+async function decide(id, st, force) {
+  const it = (current && current.id === id) ? current : S.items.find((i) => i.id === id);
+  if (!force && (st === 'donate' || st === 'trash')) {
     const risk = disposalRisk(it);
-    const bundleTip = it && (it.bundle_hint || it.cat === 'bundle');
-    sheet(`<h2>Trash or donate?</h2>${risk ? `<div class="banner warn">⚠️ <b>Wait:</b> ${esc(risk)} It might be worth more than it looks. Consider researching it first.</div>
-      <button class="full primary" data-act="researchfirst" data-id="${id}" style="margin-bottom:8px">🔎 Research it first</button>` : ''}
-      ${bundleTip ? `<div class="banner info">💡 This could sell as part of a lot with similar items. <a href="#/item/${id}" data-act="closesheet">See bundle ideas</a></div>` : ''}<div class="stack">
-      <button class="full d-keep" data-act="tkpick" data-id="${id}" data-k="donate">🎁 Donate</button>
-      <button class="full d-trash" data-act="tkpick" data-id="${id}" data-k="trash">🗑️ Trash</button>
-      <button class="full" data-act="tkpick" data-id="${id}" data-k="">Decide later (just mark Trash/Donate)</button></div>`);
-    return;
+    if (risk) {
+      sheet(`<h2>${st === 'donate' ? 'Donate' : 'Trash'} ${pad(it.num)}?</h2><div class="banner warn">⚠️ ${esc(risk)} It might be worth more than it looks.</div><div class="stack">
+        <button class="full primary" data-act="researchfirst" data-id="${id}">🔎 Check its value first</button>
+        <button class="full" data-act="decideforce" data-id="${id}" data-st="${st}">${st === 'donate' ? '🎁 Donate anyway' : '🗑️ Trash anyway'}</button>
+        <button class="full" data-act="closesheet">Cancel</button></div>`);
+      return;
+    }
   }
-  await patch(id, { status: st });
-  if (st === 'ready') {
-    sheet(`<h2>Saved as SELL</h2><p>Your listing is being written. Take extra listing photos now?</p><div class="stack">
-      <button class="primary full" data-act="sellphotos" data-id="${id}">📷 Take listing photos</button>
-      <button class="full" data-act="sellskip" data-id="${id}">Skip: scan next item</button></div>`);
-    return;
+  await patch(id, DECIDE[st]);
+  afterDecision(`Saved: ${DECIDE_LABEL[st]}${st === 'ready' ? '. Price and listing on the way' : ''}`);
+}
+
+// Bulk decisions: one consolidated warning instead of one per item.
+async function bulkDecide(st, skipRisky) {
+  const list = S.items.filter((x) => selected.has(x.id));
+  let ids = list.map((x) => x.id);
+  if (skipRisky === undefined && (st === 'donate' || st === 'trash')) {
+    const risky = list.filter((x) => disposalRisk(x));
+    if (risky.length) {
+      sheet(`<h2>${DECIDE_LABEL[st]} ${list.length} items?</h2>
+        <div class="banner warn">⚠️ ${risky.length} of them might be worth checking first (not identified yet, still being priced, possibly collectible or flagged): ${risky.slice(0, 12).map((x) => pad(x.num)).join(', ')}${risky.length > 12 ? '…' : ''}</div>
+        <div class="stack"><button class="full primary" data-act="bulkdecidego" data-st="${st}" data-skip="1">${DECIDE_LABEL[st]} the other ${list.length - risky.length}</button>
+        <button class="full" data-act="bulkdecidego" data-st="${st}" data-skip="0">${DECIDE_LABEL[st]} all ${list.length}</button>
+        <button class="full" data-act="closesheet">Cancel</button></div>`);
+      return;
+    }
   }
-  afterDecision(st === 'keep' ? 'Saved: KEEP' : 'Saved');
+  if (skipRisky) ids = list.filter((x) => !disposalRisk(x)).map((x) => x.id);
+  if (!ids.length) return toast('Nothing to change');
+  let changed = 0, skipped = 0;
+  for (let i = 0; i < ids.length; i += 25) {
+    const r = await api('/api/bulk', { method: 'POST', json: { ids: ids.slice(i, i + 25), action: 'decide', ...DECIDE[st] } });
+    changed += r.changed; skipped += r.skipped;
+  }
+  toast(`${changed} marked ${DECIDE_LABEL[st]}${skipped ? ` · ${skipped} skipped (listed, sold or in a lot)` : ''}`);
+  selected.clear(); selectMode = false; await refresh('full'); renderItems();
+}
+
+function doneSheet(ids, kind) {
+  // kind: donate | trash | mixed
+  const last = localStorage.getItem('js_charity') || '';
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  if (kind === 'trash') return markDone(ids, {});
+  sheet(`<h2>Mark ${ids.length > 1 ? ids.length + ' items' : 'item'} as donated</h2>
+    <label>Donation date</label><input id="ddate" type="date" value="${today}">
+    <label>Charity or place (optional)</label><input id="dchar" type="text" value="${esc(last)}" placeholder="e.g. Amvets">
+    <div class="row" style="margin-top:10px"><button data-act="closesheet">Cancel</button><button class="primary" data-act="donego" data-ids="${ids.join(',')}">✅ Donated</button></div>`);
+}
+
+async function markDone(ids, extra) {
+  let changed = 0;
+  for (let i = 0; i < ids.length; i += 25) {
+    const r = await api('/api/bulk', { method: 'POST', json: { ids: ids.slice(i, i + 25), action: 'done', ...extra } });
+    changed += r.changed;
+  }
+  toast(`✅ ${changed} item${changed === 1 ? '' : 's'} done. Nice work.`);
+  selected.clear(); selectMode = false;
+  if (current && ids.includes(current.id)) current = await api('/api/items/' + current.id);
+  await refresh('full'); render();
+}
+
+function deleteWarning(list) {
+  const listed = list.filter((x) => (x.listed_on || []).length);
+  const sold = list.filter((x) => x.status === 'sold');
+  const lots = list.filter((x) => x.kind === 'bundle');
+  let w = '';
+  if (listed.length) w += `<div class="banner warn">Still posted on a marketplace: ${listed.map((x) => `${pad(x.num)} (${x.listed_on.map((k) => (MKT[k] || {}).name || k).join(', ')})`).join('; ')}. JunkSort can't remove those listings. Take them down in the marketplace app.</div>`;
+  if (sold.length) w += `<div class="banner warn">${sold.length} sold item${sold.length > 1 ? 's' : ''}: the recorded sale${sold.length > 1 ? 's' : ''} will disappear from Progress.</div>`;
+  if (lots.length) w += `<div class="banner info">Deleting a lot keeps its items (they become individual again).</div>`;
+  return w;
 }
 
 function afterDecision(msg) {
-  toast(msg + ' — ready for the next item');
-  if (location.hash.startsWith('#/item/')) location.hash = '#/scan'; else render();
+  toast(msg);
+  if (location.hash.startsWith('#/item/')) location.hash = '#/items'; else render();
+}
+
+async function runReset() {
+  const msg = $('#resetmsg');
+  try {
+    let r;
+    do {
+      r = await api('/api/reset/step', { method: 'POST' });
+      if (msg) msg.textContent = r.remaining ? `Deleting… ${r.remaining} items left` : '';
+      toast(r.remaining ? `Resetting… ${r.remaining} left` : 'Reset finished', 1500);
+    } while (!r.done);
+    await refresh('full');
+    toast('Inventory reset. Next item will be #001', 4000);
+    location.hash = '#/scan'; render();
+  } catch (e) {
+    toast('Reset paused: ' + e.message + '. Tap "Finish reset" to continue.', 6000);
+    await refresh('full'); render();
+  }
+}
+
+// Remove anything still waiting to upload for items that no longer exist.
+async function dropQueued(itemIds) {
+  const set = new Set(itemIds);
+  for (const e of await idb.all()) if (set.has(e.itemId)) await idb.del(e.photoId);
+  pending = await idb.all();
 }
 
 async function copyText(text, label) {
@@ -877,9 +1085,13 @@ async function sharePhotos(it) {
   if (!photos.length) return toast('No photos');
   toast('Preparing photos…');
   const files = [];
-  for (let i = 0; i < photos.length; i++) {
-    const b = await (await fetch(photoSrc(photos[i].id))).blob();
-    files.push(new File([b], `JunkSort ${photoName(it, i).replace('.jpg', '')} ${safeName(it.title)}.jpg`, { type: 'image/jpeg' }));
+  try {
+    for (let i = 0; i < photos.length; i++) {
+      const b = await photoBlob(photos[i].id);
+      files.push(new File([b], `JunkSort ${photoName(it, i).replace('.jpg', '')} ${safeName(it.title)}.jpg`, { type: 'image/jpeg' }));
+    }
+  } catch (e) {
+    return toast('Couldn\'t load the photos (' + e.message + '). Nothing was shared. Try again.', 5000);
   }
   if (navigator.canShare && navigator.canShare({ files })) {
     try { await navigator.share({ files, title: it.title }); } catch (e) { /* cancelled */ }
@@ -905,75 +1117,234 @@ async function photoIdsFor(it) {
   return (full.photo_list || []).map((p) => p.id);
 }
 
-function exportPhotosSheet(list) {
+// Exports are tracked per photo (by its ID), never by file name.
+//  - Folder save (tested on the owner's S25: eBay and Facebook pickers see the folder): a
+//    successful write proves the export, so photos are marked automatically.
+//  - Download / ZIP / Share can't be verified: JunkSort asks "Did the photos save?" first.
+// Fetch a stored photo; anything other than a real image (error page, missing photo,
+// expired session) throws, so it can never be saved as a .jpg or marked as exported.
+async function photoBlob(id) {
+  const r = await fetch(photoSrc(id));
+  if (!r.ok) throw new Error(`photo not available (HTTP ${r.status})`);
+  const b = await r.blob();
+  if (!b.size || !/^image\//.test(b.type || r.headers.get('Content-Type') || '')) throw new Error('photo not available');
+  return b;
+}
+
+async function sha256(blob) {
+  const d = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return [...new Uint8Array(d)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function exportPlan(mode, ids) {
+  return api('/api/export/plan', { method: 'POST', json: { mode, ids } });
+}
+
+function exportPhotosSheet(list, label) {
   if (!list.length) return toast('Nothing selected');
   const ids = list.map((x) => x.id).join(',');
   const fs = 'showDirectoryPicker' in window;
-  sheet(`<h2>Save photos of ${list.length} item${list.length > 1 ? 's' : ''}</h2><div class="stack">
-    ${fs ? `<button class="full primary" data-act="exportgo" data-how="folder" data-ids="${ids}">📁 Save into folders on this phone</button>` : ''}
-    <button class="full" data-act="exportgo" data-how="download" data-ids="${ids}">⬇️ Download photos (named 002-01…)</button>
-    <button class="full" data-act="exportgo" data-how="zip" data-ids="${ids}">🗜️ One ZIP with a folder per item</button>
+  sheet(`<h2>${esc(label || `Save photos of ${list.length} item${list.length > 1 ? 's' : ''}`)}</h2><div class="stack">
+    ${fs ? `<button class="full primary" data-act="exportgo" data-how="folder" data-ids="${ids}">📁 Save to phone folder</button>` : ''}
+    <button class="full" data-act="exportgo" data-how="download" data-ids="${ids}">⬇️ Download photos</button>
+    <button class="full" data-act="exportgo" data-how="zip" data-ids="${ids}">🗜️ One ZIP file</button>
     <button class="full" data-act="closesheet">Cancel</button></div>
-    <p class="muted small">Folders are named like "JunkSort/002 - U2 Funko Pop". Photos you already saved there are skipped. Your cloud photos are never changed.</p>`);
+    <p class="muted small">All photos of these items, including ones saved before. Your photos in JunkSort are never changed.</p>`);
 }
 
-async function exportPhotos(list, how) {
+let folderHandle = null; // remembered for this session; also stored on the phone for next time
+async function getPhotoFolder(forcePick) {
+  let root = forcePick ? null : (folderHandle || await idb.kvGet('photoDir').catch(() => null));
+  if (root && typeof root.queryPermission !== 'function') root = null;
+  if (root) {
+    let perm = await root.queryPermission({ mode: 'readwrite' }).catch(() => 'denied');
+    if (perm !== 'granted') perm = await root.requestPermission({ mode: 'readwrite' }).catch(() => 'denied');
+    if (perm !== 'granted') root = null;
+  }
+  if (!root) {
+    root = await window.showDirectoryPicker({ id: 'junksort-photos', mode: 'readwrite', startIn: 'pictures' });
+    await idb.kvSet('photoDir', root).catch(() => {});
+  }
+  folderHandle = root;
+  // Pick "Pictures" and JunkSort makes Pictures/JunkSort; if you picked a JunkSort folder, it's used as is.
+  return root.name.toLowerCase() === 'junksort' ? root : root.getDirectoryHandle('JunkSort', { create: true });
+}
+
+function folderSetupSheet(then) {
+  sheet(`<h2>📁 Choose where photos go (one time)</h2>
+    <ol class="steps"><li>Tap <b>Choose folder</b>.</li><li>Open <b>Pictures</b>.</li><li>Tap <b>Use this folder</b>, then <b>Allow</b>.</li></ol>
+    <p class="small">JunkSort makes <b>Pictures/JunkSort/001 - Item name/</b> folders. eBay and Facebook can pick photos from them. Your phone may ask to allow it again after a restart.</p>
+    <div class="row"><button data-act="closesheet">Cancel</button><button class="primary" data-act="folderpick" data-then="${esc(then || '')}">Choose folder</button></div>`);
+}
+
+async function fileExists(dir, name) {
+  try { return await (await dir.getFileHandle(name)).getFile(); } catch (e) { return null; }
+}
+
+// Write one photo without ever overwriting a different file:
+//  - same file name holds the SAME photo (hash matches) → nothing to write;
+//  - name free → write it;  - name taken by something else → next free name "001-01 (2).jpg".
+async function writePhoto(dir, baseName, blob, hash) {
+  const stem = baseName.replace(/\.jpg$/i, '');
+  for (let n = 1; n < 50; n++) {
+    const name = n === 1 ? `${stem}.jpg` : `${stem} (${n}).jpg`;
+    const existing = await fileExists(dir, name);
+    if (existing) {
+      if (existing.size === blob.size && (await sha256(existing)) === hash) return name; // already there
+      continue;
+    }
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable(); await w.write(blob); await w.close();
+    return name;
+  }
+  throw new Error('Too many files with the same name');
+}
+
+let exporting = false;
+async function exportPhotos(mode, ids, how) {
+  if (exporting) return;
+  if (how === 'folder' && !('showDirectoryPicker' in window)) how = 'download';
+  if (how === 'folder' && !folderHandle && !(await idb.kvGet('photoDir').catch(() => null)) && !exportPhotos.setupShown) {
+    exportPhotos.setupShown = true;
+    exportPhotos.pending = { mode, ids, how };
+    return folderSetupSheet('resume');
+  }
+  exporting = true;
+  const marks = [], folders = {};
+  let done = 0, failed = 0, total = 0;
+  const flushMarks = async () => {
+    if (!marks.length && !Object.keys(folders).length) return;
+    await api('/api/export/done', { method: 'POST', json: { photos: marks.splice(0), folders: { ...folders } } });
+  };
   try {
-    if (how === 'folder' && !('showDirectoryPicker' in window)) how = 'download';
-    let done = 0, skipped = 0;
+    const plan = await exportPlan(mode, ids);
+    total = plan.items.reduce((a, x) => a + x.photos.length, 0);
+    if (!total) {
+      toast(plan.waiting ? `${plan.waiting} selling item${plan.waiting > 1 ? 's are' : ' is'} still being identified. Export them a little later.` : 'No new photos to save', 4000);
+      return;
+    }
     if (how === 'folder') {
-      let root = await idb.kvGet('photoDir').catch(() => null);
-      if (root) {
-        let perm = await root.queryPermission({ mode: 'readwrite' });
-        if (perm !== 'granted') perm = await root.requestPermission({ mode: 'readwrite' });
-        if (perm !== 'granted') root = null;
-      }
-      if (!root) {
-        toast('Pick a folder, e.g. Pictures, then tap "Use this folder"', 4000);
-        root = await window.showDirectoryPicker({ id: 'junksort-photos', mode: 'readwrite', startIn: 'pictures' });
-        await idb.kvSet('photoDir', root).catch(() => {});
-      }
-      const base = root.name === 'JunkSort' ? root : await root.getDirectoryHandle('JunkSort', { create: true });
-      for (const it of list) {
-        const ids = await photoIdsFor(it);
-        const dir = await base.getDirectoryHandle(folderName(it), { create: true });
-        for (let i = 0; i < ids.length; i++) {
-          const name = photoName(it, i);
-          try { await dir.getFileHandle(name); skipped++; continue; } catch (e) { /* not there yet */ }
-          const blob = await (await fetch(photoSrc(ids[i]))).blob();
-          const fh = await dir.getFileHandle(name, { create: true });
-          const w = await fh.createWritable(); await w.write(blob); await w.close();
-          done++; toast(`Saving photos… ${done}`, 1500);
+      const base = await getPhotoFolder(false);
+      for (const it of plan.items) {
+        const folderName = it.folder || `${String(it.num).padStart(3, '0')} - ${safeName(it.title)}`;
+        const dir = await base.getDirectoryHandle(folderName, { create: true });
+        folders[it.id] = folderName;
+        const used = it.photos.length;
+        for (let i = 0; i < used; i++) {
+          const p = it.photos[i];
+          try {
+            const blob = await photoBlob(p.id);
+            const hash = await sha256(blob);
+            const want = p.export_name && p.export_hash === hash ? p.export_name.split('/').pop() : `${String(it.num).padStart(3, '0')}-${String((p.pos ?? i) + 1).padStart(2, '0')}.jpg`;
+            const name = await writePhoto(dir, want, blob, hash);
+            marks.push({ id: p.id, item_id: p.item_id, name: `${folderName}/${name}`, hash });
+            done++;
+          } catch (e) { failed++; }
+          if (marks.length >= 10) await flushMarks();
+          toast(`Saved ${done} of ${total}…`, 1200);
         }
       }
-      toast(`Saved ${done} photo${done === 1 ? '' : 's'} to ${root.name}/JunkSort${skipped ? ` (${skipped} already there)` : ''}`, 4000);
-    } else if (how === 'zip') {
-      const zw = new JSZipLite.ZipWriter();
-      for (const it of list) {
-        const ids = await photoIdsFor(it);
-        for (let i = 0; i < ids.length; i++) { await zw.add(`JunkSort/${folderName(it)}/${photoName(it, i)}`, await (await fetch(photoSrc(ids[i]))).blob()); done++; }
-      }
-      const a = document.createElement('a'); a.href = URL.createObjectURL(zw.finish());
-      a.download = `JunkSort-photos-${new Date().toISOString().slice(0, 10)}.zip`; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      toast(`ZIP with ${done} photos downloaded. Open it in My Files → Extract to get folders.`, 5000);
+      await flushMarks();
+      toast(`📁 Saved ${done} photo${done === 1 ? '' : 's'} to ${base.name === 'JunkSort' ? 'Pictures/JunkSort' : base.name}${failed ? ` · ${failed} failed (not marked, try again)` : ''}`, 5000);
     } else {
-      for (const it of list) {
-        const ids = await photoIdsFor(it);
-        for (let i = 0; i < ids.length; i++) {
-          const blob = await (await fetch(photoSrc(ids[i]))).blob();
+      // Download / ZIP: can't confirm the phone kept them, so ask before marking.
+      const files = [];
+      for (const it of plan.items) {
+        const folderName = it.folder || `${String(it.num).padStart(3, '0')} - ${safeName(it.title)}`;
+        it.photos.forEach((p, i) => files.push({ p, it, folderName, n: `${String(it.num).padStart(3, '0')}-${String((p.pos ?? i) + 1).padStart(2, '0')}` }));
+      }
+      if (how === 'zip') {
+        const zw = new JSZipLite.ZipWriter();
+        for (const f of files) { await zw.add(`JunkSort/${f.folderName}/${f.n}.jpg`, await photoBlob(f.p.id)); done++; }
+        const a = document.createElement('a'); a.href = URL.createObjectURL(zw.finish());
+        a.download = `JunkSort-photos-${new Date().toISOString().slice(0, 10)}.zip`; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      } else {
+        for (const f of files) {
+          const blob = await photoBlob(f.p.id);
           const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-          a.download = `JunkSort ${photoName(it, i).replace('.jpg', '')} ${safeName(it.title)}.jpg`; a.click();
+          a.download = `JunkSort ${f.n} ${safeName(f.it.title)}.jpg`; a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 10000);
           done++; await new Promise((r) => setTimeout(r, 350));
         }
       }
-      toast(`${done} photo${done === 1 ? '' : 's'} downloaded (Gallery → Download album)`, 4000);
+      exportPhotos.confirm = { files: files.map((f) => ({ id: f.p.id, item_id: f.p.item_id })), folders: Object.fromEntries(files.map((f) => [f.it.id, f.folderName])) };
+      sheet(`<h2>Did the ${done} photo${done === 1 ? '' : 's'} save?</h2><p class="small">${how === 'zip' ? 'Check Downloads for the ZIP file.' : 'Check the Download album in your Gallery.'} Answer <b>Yes</b> only if they're there; otherwise they'll be offered again next time.</p>
+        <div class="row"><button data-act="exportno">No</button><button class="primary" data-act="exportyes">Yes, they saved</button></div>`);
     }
   } catch (e) {
-    if (e && e.name === 'AbortError') return;
-    toast('Saving photos failed: ' + (e.message || e), 5000);
+    if (e && e.name === 'AbortError') toast('Cancelled. Nothing was marked as saved');
+    else toast('Saving photos stopped: ' + (e.message || e) + '. Photos not saved are offered again next time', 5000);
+    try { await flushMarks(); } catch (x) { /* only successful writes were queued */ }
+  } finally {
+    exporting = false;
+    await refresh(true);
+    if (location.hash.startsWith('#/item/') && current) { current = await api('/api/items/' + current.id).catch(() => current); render(); }
   }
+}
+
+// ---------------- Progress (from inventory records only, no AI) ----------------
+// Physical counts use real items (a lot's items count individually); money from a lot
+// sale is counted once, on the lot. Test items and deleted items are left out.
+function progressNumbers() {
+  const all = (S ? S.items : []).filter((x) => !x.is_test);
+  const lots = new Map(all.filter((x) => x.kind === 'bundle').map((x) => [x.id, x]));
+  const things = all.filter((x) => x.kind !== 'bundle');
+  const eff = (x) => (x.bundle_id && lots.get(x.bundle_id)) || x;   // a lot's decision applies to its items
+  const n = { scanned: things.length, awaiting: 0, toSell: 0, toDonate: 0, toTrash: 0, kept: 0, donated: 0, discarded: 0, sold: 0 };
+  let rLow = 0, rHigh = 0, rKnown = 0, rUnknown = 0;
+  for (const x of things) {
+    const e = eff(x);
+    let cleared = false;
+    if (e.status === 'sold') { n.sold++; cleared = true; }
+    else if (e.status === 'keep') n.kept++;
+    else if (e.status === 'trash' && e.done) { isDonate(e) ? n.donated++ : n.discarded++; cleared = true; }
+    else if (e.status === 'trash') isDonate(e) ? n.toDonate++ : n.toTrash++;
+    else if (['ready', 'listed'].includes(e.status)) n.toSell++;
+    else n.awaiting++;
+    if (cleared) {
+      const lo = x.original_price ?? x.retail_low, hi = x.original_price ?? x.retail_high ?? x.retail_low;
+      if (lo != null) { rLow += lo; rHigh += hi; rKnown++; } else rUnknown++;
+    }
+  }
+  n.cleared = n.sold + n.donated + n.discarded;
+  // Money: lots and loose items only (never a lot's items), so nothing is counted twice.
+  const sellers = all.filter((x) => !x.bundle_id);
+  const potential = sellers.filter((x) => ['ready', 'listed'].includes(x.status) && !x.archived).reduce((a, x) => a + (x.net != null ? x.net : (x.price || 0)), 0);
+  const soldOnes = sellers.filter((x) => x.status === 'sold');
+  const gross = soldOnes.reduce((a, x) => a + (x.sold_price || 0), 0);
+  const expenses = soldOnes.reduce((a, x) => a + (x.sold_expenses || 0), 0);
+  return { n, retail: { low: rLow, high: rHigh, known: rKnown, unknown: rUnknown }, potential, gross, expenses };
+}
+
+const roundMoney = (v) => { const r = v >= 1000 ? 50 : 10; return '$' + (Math.round(v / r) * r).toLocaleString(); };
+
+function renderProgress() {
+  setTab('scan');
+  const { n, retail, potential, gross, expenses } = progressNumbers();
+  // Only show lines that have something in them (less to read).
+  const row = (label, val, f, always) => (val || always ? `<a class="prow" href="#/items" data-act="gofilter" data-f="${f}"><span>${label}</span><b>${val}</b></a>` : '');
+  view.innerHTML = `
+    <div class="row" style="align-items:center"><a href="#/scan" class="linkbtn" style="flex:none">‹ Back</a><h1 style="flex:1;margin:0">Progress</h1></div>
+    <div class="bigstat"><b>${n.cleared}</b> item${n.cleared === 1 ? '' : 's'} cleared out<div class="muted small">sold, donated or discarded</div></div>
+    <div class="card plist">
+      ${row('Scanned', n.scanned, 'all', true)}
+      ${row('Waiting for a decision', n.awaiting, 'awaiting', true)}
+      ${row('To sell', n.toSell, 'sell')}${row('To donate', n.toDonate, 'donate')}${row('To trash', n.toTrash, 'trash')}
+      ${row('Kept', n.kept, 'kept')}${row('Donated', n.donated, 'donated')}${row('Discarded', n.discarded, 'discarded')}${row('Sold', n.sold, 'sold')}
+    </div>
+    <div class="card">
+      <b>Original value of what you've cleared</b>
+      <div class="bigmoney">${retail.known ? (Math.abs(retail.high - retail.low) < 1 ? `about ${roundMoney(retail.low)}` : `about ${roundMoney(retail.low)}–${roundMoney(retail.high)}`) : '—'}</div>
+      <div class="muted small">Rough estimate of what these things cost new (your own amounts where you entered them, otherwise AI estimates)${retail.unknown ? `; ${retail.unknown} item${retail.unknown === 1 ? '' : 's'} with unknown value not included` : ''}. Not what you actually spent, not money you can get back, not a donation value.</div>
+    </div>
+    <div class="card">
+      <div class="prow"><span>Sales recorded</span><b>${money(gross)}</b></div>
+      ${expenses ? `<div class="prow"><span>After the expenses you entered</span><b>${money(gross - expenses)}</b></div>` : '<div class="muted small">Before any fees or costs you haven\'t entered.</div>'}
+      <div class="prow" style="margin-top:6px"><span>Still to sell (estimate)</span><b>~${money(potential)}</b></div>
+      <div class="muted small">Estimated money from items you're selling. Not earned until they sell.</div>
+    </div>
+    <p class="muted small">Test items aren't counted. Items in a lot are counted one by one; a lot's sale is counted once.</p>`;
 }
 
 // ---------------- printable lists & CSV (no AI) ----------------
@@ -987,13 +1358,27 @@ function listRows(list) {
   }));
 }
 
+const DONATION_DISCLAIMER = 'These records are provided for personal organization and reference only. They are not tax advice, do not establish deductible donation values, and are not sufficient on their own for tax filing. Retain applicable receipts and supporting documentation, and consult a qualified tax professional regarding your individual circumstances.';
+
 function renderPrint() {
-  const list = filteredItems(); // bundle members are never in these lists, so nothing is counted twice
+  const list = filteredItems(); // items inside a lot are never in these lists, so nothing is counted twice
+  $('#tabs').hidden = true;
+  if (filter === 'donated') {
+    // Donation list: no prices, no retail estimates (see disclaimer).
+    view.innerHTML = `<div class="printpage">
+      <div class="noprint row" style="margin-bottom:10px"><a class="btn" href="#/items">‹ Back</a><button class="primary" data-act="doprint">🖨️ Print / Save PDF</button><button data-act="csv">CSV</button></div>
+      <h1>Donation record${donYear ? ' ' + donYear : ''}</h1>
+      <div class="muted small">Printed ${new Date().toLocaleDateString()} · ${list.length} item${list.length === 1 ? '' : 's'}</div>
+      <p class="disclaimer"><b>Donation recordkeeping disclaimer.</b> ${DONATION_DISCLAIMER}</p>
+      <table class="ptable"><thead><tr><th>#</th><th></th><th>Item</th><th>Condition</th><th>Date donated</th><th>Charity</th></tr></thead>
+      <tbody>${list.map((it) => `<tr><td>${pad(it.num)}</td><td>${it.photo ? `<img src="${photoSrc(it.photo)}" alt="">` : ''}</td><td>${esc(it.title)}</td><td>${esc(it.condition || '')}</td><td>${esc(it.donated_on || '')}</td><td>${esc(it.charity || '')}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><td colspan="6"><b>${list.length} item${list.length === 1 ? '' : 's'}</b></td></tr></tfoot></table></div>`;
+    return;
+  }
   const rows = listRows(list);
   const totPrice = rows.reduce((a, r) => a + (Number(r.price) || 0), 0), totNet = rows.reduce((a, r) => a + (Number(r.net) || 0), 0);
-  $('#tabs').hidden = true;
   view.innerHTML = `<div class="printpage">
-    <div class="noprint row" style="margin-bottom:10px"><a class="btn" href="#/items" data-act="closeprint">‹ Back</a><button class="primary" data-act="doprint">🖨️ Print / Save PDF</button><button data-act="csv">CSV</button></div>
+    <div class="noprint row" style="margin-bottom:10px"><a class="btn" href="#/items">‹ Back</a><button class="primary" data-act="doprint">🖨️ Print / Save PDF</button><button data-act="csv">CSV</button></div>
     <h1>JunkSort: ${esc(CAT_LABEL[filter] || 'Items')}</h1>
     <div class="muted small">${new Date().toLocaleDateString()} · ${rows.length} item${rows.length === 1 ? '' : 's'}${query ? ` · search "${esc(query)}"` : ''}</div>
     <table class="ptable"><thead><tr><th>✓</th><th>#</th><th></th><th>Item</th><th>Status</th><th>Marketplace</th><th class="r">Price / value</th><th class="r">Est. net</th><th>Location</th></tr></thead>
@@ -1003,12 +1388,19 @@ function renderPrint() {
 }
 
 function downloadCSV(list) {
-  const rows = listRows(list);
-  const head = ['Number', 'Item', 'Status', 'Marketplace', 'Price or value', 'Est. net', 'Location'];
-  const csv = [head].concat(rows.map((r) => [r.num, r.name, r.status, r.market, r.price ?? '', r.net ?? '', r.location]))
-    .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  let head, body;
+  if (filter === 'donated') {
+    head = ['Number', 'Item', 'Condition', 'Date donated', 'Charity'];
+    body = list.map((it) => [pad(it.num), it.title, it.condition || '', it.donated_on || '', it.charity || '']);
+    body.push([], ['Disclaimer: ' + DONATION_DISCLAIMER]);
+  } else {
+    const rows = listRows(list);
+    head = ['Number', 'Item', 'Status', 'Marketplace', 'Price or value', 'Est. net', 'Location'];
+    body = rows.map((r) => [r.num, r.name, r.status, r.market, r.price ?? '', r.net ?? '', r.location]);
+  }
+  const csv = [head].concat(body).map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-  a.download = `JunkSort-${filter}-${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+  a.download = `JunkSort-${filter}${filter === 'donated' && donYear ? '-' + donYear : ''}-${new Date().toISOString().slice(0, 10)}.csv`; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
@@ -1151,13 +1543,67 @@ document.addEventListener('click', async (e) => {
         setTimeout(() => $('#nm') && $('#nm').focus(), 50); return;
       }
       case 'savename': { const v = $('#nm').value.trim(); sheet(null); await patch(it.id, { user_title: v || null }); return render(); }
-      case 'savenotes': await patch(it.id, { location: $('#loc').value, user_notes: $('#notes').value }); toast('Saved'); return render();
+      case 'savenotes': await patch(it.id, { location: $('#loc').value, user_notes: $('#notes').value, ...($('#origp') ? { original_price: $('#origp').value } : {}) }); toast('Saved'); return render();
       case 'toggletest': await patch(it.id, { is_test: !it.is_test }); return render();
       case 'run': {
         const r = await api(`/api/items/${(it && it.id) || id}/run`, { method: 'POST', json: { kind: el.dataset.kind } });
         current = r.item; toast(el.dataset.kind === 'listing' ? 'Writing listing…' : 'Research started'); await refresh(true); return render();
       }
-      case 'delete':
+      case 'decideforce': sheet(null); return decide(id, el.dataset.st, true);
+      case 'bulkdecide': return bulkDecide(el.dataset.st);
+      case 'bulkdecidego': sheet(null); return bulkDecide(el.dataset.st, el.dataset.skip === '1');
+      case 'markdonated': return doneSheet([it.id], 'donate');
+      case 'markdiscarded': return markDone([it.id], {});
+      case 'bulkdone': {
+        const list = S.items.filter((x) => selected.has(x.id) && x.status === 'trash' && !x.done && !x.bundle_id);
+        if (!list.length) return toast('Select items marked Donate or Trash');
+        const don = list.filter(isDonate).map((x) => x.id), tr = list.filter((x) => !isDonate(x)).map((x) => x.id);
+        if (tr.length) await markDone(tr, {});
+        if (don.length) return doneSheet(don, 'donate');
+        return;
+      }
+      case 'donego': {
+        const ids = el.dataset.ids.split(','), d = $('#ddate').value, ch = $('#dchar').value.trim();
+        if (ch) localStorage.setItem('js_charity', ch);
+        sheet(null); return markDone(ids, { donated_on: d, charity: ch });
+      }
+      case 'donyear': donYear = el.dataset.y; return renderItems();
+      case 'resetgo': {
+        if (($('#resetword').value || '').trim().toUpperCase() !== 'RESET') return toast('Type RESET to confirm');
+        if (!confirm('Delete every item and its photos permanently? This cannot be undone.')) return;
+        // Photos still waiting on this phone belong to the old inventory: clear them first.
+        for (const e of await idb.all()) await idb.del(e.photoId);
+        pending = []; lastScanned = null; current = null;
+        await api('/api/reset/start', { method: 'POST', json: { confirm: 'RESET' } });
+        return runReset();
+      }
+      case 'resetcontinue': return runReset();
+      case 'bulkdelete': {
+        const list = S.items.filter((x) => selected.has(x.id));
+        sheet(`<h2>Delete ${list.length} item${list.length > 1 ? 's' : ''} permanently?</h2>${deleteWarning(list)}
+          <p class="small">Their photos and records are removed for good (your AI spending history is kept). This can't be undone.</p>
+          <div class="row"><button data-act="closesheet">Cancel</button><button class="dangerbtn" data-act="bulkdeletego">Delete ${list.length}</button></div>`);
+        return;
+      }
+      case 'bulkdeletego': {
+        sheet(null);
+        const ids = [...selected]; let n = 0;
+        for (let i = 0; i < ids.length; i += 25) n += (await api('/api/bulk', { method: 'POST', json: { ids: ids.slice(i, i + 25), action: 'delete' } })).changed;
+        await dropQueued(ids);
+        toast(`Deleted ${n}`); selected.clear(); selectMode = false; await refresh('full'); return renderItems();
+      }
+      case 'delete': {
+        sheet(`<h2>Delete ${pad(it.num)} permanently?</h2>${deleteWarning([it])}
+          <p class="small">${esc(it.title)}: its photos and records are removed for good (your AI spending history is kept). This can't be undone.</p>
+          <div class="row"><button data-act="closesheet">Cancel</button><button class="dangerbtn" data-act="deletego">Delete</button></div>`);
+        return;
+      }
+      case 'deletego': {
+        sheet(null);
+        await api('/api/items/' + it.id, { method: 'DELETE' }); await dropQueued([it.id]);
+        current = null; toast('Deleted'); await refresh('full'); location.hash = '#/items'; return;
+      }
+      case 'olddelete':
         if (!confirm(`Delete ${pad(it.num)} and its photos? This cannot be undone.`)) return;
         await api('/api/items/' + it.id, { method: 'DELETE' }); current = null; toast('Deleted'); await refresh(true); location.hash = '#/items'; return;
       case 'photomenu': {
@@ -1243,7 +1689,7 @@ document.addEventListener('click', async (e) => {
       case 'choosemkt': { await patch(it.id, { chosen_platform: el.dataset.k }); listingKey = el.dataset.k; toast('Marketplace changed'); return render(); }
       case 'listedon': { await patch(it.id, { listed_on_add: el.dataset.k }); toast('Marked as listed'); return render(); }
       case 'unlisted': { await patch(it.id, { listed_on_remove: el.dataset.k }); return render(); }
-      case 'done': { await patch(it.id, { done: true }); toast('Done ✅ Moved to the archive'); return render(); }
+      case 'done': return doneSheet([it.id], isDonate(it) ? 'donate' : 'trash');
       case 'undone': { await patch(it.id, { done: false }); return render(); }
       case 'archive': { await patch(it.id, { archived: !it.archived }); toast(it.archived ? 'Restored to active' : 'Archived'); return render(); }
       case 'lotfromsuggest': case 'makelot': {
@@ -1267,6 +1713,7 @@ document.addEventListener('click', async (e) => {
       case 'shutter': return camShot(false);
       case 'camsame': return camShot(true);
       case 'camclose': return closeBatchCamera();
+      case 'camsell': return camToggleSell();
       case 'selectmode': selectMode = !selectMode; selected.clear(); return renderItems();
       case 'toggleselect': { e.preventDefault(); selected.has(id) ? selected.delete(id) : selected.add(id); return renderItems(); }
       case 'selectall': filteredItems().forEach((x) => selected.add(x.id)); return renderItems();
@@ -1278,11 +1725,24 @@ document.addEventListener('click', async (e) => {
         selected.clear(); selectMode = false; await refresh('full'); return renderItems();
       }
       case 'exportsel': { const list = S.items.filter((x) => selected.has(x.id)); return exportPhotosSheet(list); }
-      case 'savefolder': return exportPhotos([it], 'folder');
-      case 'exportgo': { sheet(null); const list = S.items.filter((x) => (el.dataset.ids || '').split(',').includes(x.id)); return exportPhotos(list, el.dataset.how); }
+      case 'exportnew': return exportPhotos('new', null, 'folder');
+      case 'exportitem': return exportPhotosSheet([it], `Save photos of ${pad(it.num)}`);
+      case 'exportgo': { sheet(null); return exportPhotos('items', (el.dataset.ids || '').split(','), el.dataset.how); }
+      case 'folderpick': {
+        sheet(null);
+        try { await getPhotoFolder(true); toast('Folder set. Photos will go to Pictures/JunkSort'); } catch (e) { if (e.name !== 'AbortError') toast(e.message); return; }
+        if (el.dataset.then === 'resume' && exportPhotos.pending) { const p = exportPhotos.pending; exportPhotos.pending = null; return exportPhotos(p.mode, p.ids, p.how); }
+        return render();
+      }
+      case 'exportyes': {
+        sheet(null); const c = exportPhotos.confirm; exportPhotos.confirm = null;
+        if (c) { for (let i = 0; i < c.files.length; i += 150) await api('/api/export/done', { method: 'POST', json: { photos: c.files.slice(i, i + 150), folders: c.folders } }); }
+        toast('Marked as saved'); await refresh(true); return render();
+      }
+      case 'exportno': sheet(null); exportPhotos.confirm = null; toast('Not marked. They will be offered again'); return;
       case 'listmenu': {
         sheet(`<h2>${esc(CAT_LABEL[filter] || 'Items')}: ${filteredItems().length} items</h2><div class="stack">
-          <button class="full" data-act="print">🖨️ Print / save as PDF</button>
+          <button class="full" data-act="print">🖨️ ${filter === 'donated' ? 'Print donation record' : 'Print / save as PDF'}</button>
           <button class="full" data-act="csv">📄 Download CSV (spreadsheet)</button>
           <button class="full" data-act="exportlist">📁 Save photos of these items</button>
           <button class="full" data-act="closesheet">Close</button></div>`);

@@ -80,6 +80,12 @@ export async function enqueue(env, item, kind, { manual = false, delayMs = 0, pl
   if (kind !== 'listing') await setResearchState(env, item.id);
 }
 
+export async function cancelResale(env, itemId) {
+  await env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE item_id=? AND kind IN ('research','listing') AND state IN ('queued','blocked')`)
+    .bind(Date.now(), itemId).run();
+  await setResearchState(env, itemId);
+}
+
 async function getItem(env, id) {
   return env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(id).first();
 }
@@ -161,9 +167,18 @@ export async function updateSummary(env, itemId) {
     identified: !!id || it.kind === 'bundle',
     bundle_hint: !!((val && val.sell_mode === 'bundle') || (!val && id && id.bundle_hint)),
     members: members ? members.map((m) => m.num) : null,
+    has_function: id ? id.has_function !== false : true,
+    retail_low: id && id.retail_low != null ? id.retail_low : null,
+    retail_high: id && id.retail_high != null ? id.retail_high : (id && id.retail_low != null ? id.retail_low : null),
+    unexported: 0,
     photo: ph ? ph.id : null,
     photos: ph ? ph.n : 0
   };
+  {
+    const ids = [itemId].concat(members ? members.map((m) => m.id) : []);
+    const r = await env.DB.prepare(`SELECT COUNT(*) AS n FROM photos WHERE exported_at IS NULL AND item_id IN (${ids.map(() => '?').join(',')})`).bind(...ids).first();
+    sum.unexported = r.n;
+  }
   await env.DB.prepare(`UPDATE items SET summary=?, updated_at=? WHERE id=?`).bind(JSON.stringify(sum), Date.now(), itemId).run();
 }
 
@@ -184,7 +199,10 @@ async function applyIdentify(env, job, item, data, s) {
   // Identification is new: any older valuation is now outdated (its rev is lower), so refresh it
   // when research is worthwhile or a valuation already existed.
   const fresh = await getItem(env, item.id);
-  if ((s.autoResearch && researchWorthIt(data, s)) || fresh.ai_val) await enqueue(env, fresh, 'research');
+  // Never start resale research against the owner's decision (Keep / Donate / Trash).
+  if (!['new', 'ready', 'listed'].includes(fresh.status)) return 'ok';
+  const wantsToSell = ['ready', 'listed'].includes(fresh.status); // e.g. the camera's Sell toggle
+  if (wantsToSell || (s.autoResearch && researchWorthIt(data, s)) || fresh.ai_val) await enqueue(env, fresh, 'research');
   return 'ok';
 }
 

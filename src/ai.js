@@ -88,6 +88,10 @@ export const ID_SCHEMA = obj({
   suggested_platform: S('string'),
   ship_recommended: S('boolean'),
   bundle_hint: S('boolean'),
+  has_function: S('boolean'),
+  retail_low: N,
+  retail_high: N,
+  retail_basis: STR_N,
   verdict: en('green', 'yellow', 'red', 'blue'),
   donate_ok: S('boolean'),
   summary: S('string')
@@ -198,7 +202,7 @@ export function buildIdentifyRequest(env, item, photoUrls, s) {
     reasoning: { effort: 'low' },
     max_output_tokens: 4000,
     input: [
-      { role: 'developer', content: `You are the identification and pricing assistant in JunkSort, a personal declutter app.\nYour job: identify the photographed item as precisely as the photos allow, note visible condition, accessories and missing parts, judge collectibility, and give a rough preliminary used-resale range in USD for the most practical way to sell it.\nshort_name: a SHORT recognizable product name for an inventory list, max 40 characters, e.g. "ZOSI Wireless Security Recorder" or "New Era Royals Bucket Hat". Include a model number only if confidently identified and useful. No condition, accessories or uncertainty in short_name. title: a fuller descriptive name. category: a short general category such as "Hats & caps", "Video games", "Kitchen", "Security & networking".\nIf you need more photos to identify or value it, list each one specifically in needs_photos (e.g. "Photograph the manufacturer's label", "Photograph the model number plate", "Photograph the underside", "Photograph the hallmark or signature", "Photograph the accessories", "Photograph the damaged area"). Keep needs_photos empty when identification is already clear.\nPreliminary values are AI estimates without web research; say so in prelim_basis.\n${RULES}\n${SELLING(s)}` },
+      { role: 'developer', content: `You are the identification and pricing assistant in JunkSort, a personal declutter app.\nYour job: identify the photographed item as precisely as the photos allow, note visible condition, accessories and missing parts, judge collectibility, and give a rough preliminary used-resale range in USD for the most practical way to sell it.\nshort_name: a SHORT recognizable product name for an inventory list, max 40 characters, e.g. "ZOSI Wireless Security Recorder" or "New Era Royals Bucket Hat". Include a model number only if confidently identified and useful. No condition, accessories or uncertainty in short_name. title: a fuller descriptive name. category: a short general category such as "Hats & caps", "Video games", "Kitchen", "Security & networking".\nIf you need more photos to identify or value it, list each one specifically in needs_photos (e.g. "Photograph the manufacturer's label", "Photograph the model number plate", "Photograph the underside", "Photograph the hallmark or signature", "Photograph the accessories", "Photograph the damaged area"). Keep needs_photos empty when identification is already clear.\nPreliminary values are AI estimates without web research; say so in prelim_basis.\nhas_function: true if the item can work or fail (electronics, appliances, tools, toys with batteries or moving parts); false for things like clothing, hats, books, decor, dishes.\nretail_low/retail_high: a rough range of what this item typically cost NEW when it was sold (original retail, not today's used value and not today's replacement price). Use null for both if you cannot reasonably estimate it; never invent an exact MSRP. retail_basis: a few words, e.g. "typical retail around 2015" or null.\n${RULES}\n${SELLING(s)}` },
       { role: 'user', content }
     ],
     text: { format: { type: 'json_schema', name: 'identification', strict: true, schema: ID_SCHEMA } }
