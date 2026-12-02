@@ -74,3 +74,17 @@ export async function checkPhotoSig(env, photoId, exp, sig) {
   if (!e || e < Date.now() || !sig) return false;
   return safeEqual(sig, await sign(env, `photo:${photoId}:${e}`));
 }
+
+// Research screenshots get their own signed links (different prefix and path), so a photo
+// link can never be used to fetch a screenshot or the other way round.
+export async function signedEvidenceUrl(env, origin, evId) {
+  const exp = Date.now() + 2 * 3600 * 1000;
+  const sig = await sign(env, `evidence:${evId}:${exp}`);
+  return `${origin}/api/evidence/${evId}?e=${exp}&s=${sig}`;
+}
+
+export async function checkEvidenceSig(env, evId, exp, sig) {
+  const e = parseInt(exp, 10);
+  if (!e || e < Date.now() || !sig) return false;
+  return safeEqual(sig, await sign(env, `evidence:${evId}:${e}`));
+}

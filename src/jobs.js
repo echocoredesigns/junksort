@@ -21,6 +21,10 @@ import {
 } from './ai.js';
 import { signedPhotoUrl } from './auth.js';
 import { buildComparison, MARKETS, marketKey, shortTitle, guessCategory, isShippable } from './markets.js';
+import { buildEvidenceRequest, evidenceUrls, applyEvidence, evidenceFailed } from './evidence.js';
+// Job kind 'evidence' (eBay screenshot analysis) stores its research-session id in the jobs
+// "platform" column, so the existing queue, de-duplication and budget code handle it unchanged.
+// It never changes the item's research state, preliminary estimate or online research.
 
 const MAX_RUNNING = 4;
 const MAX_ATTEMPTS = 3;
@@ -111,7 +115,7 @@ export async function setResearchState(env, itemId) {
       SUM(CASE WHEN state IN ('submitted','finishing') THEN 1 ELSE 0 END) AS running,
       SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,
       SUM(CASE WHEN state='blocked' THEN 1 ELSE 0 END) AS blocked
-     FROM jobs WHERE item_id=? AND kind!='listing'`).bind(itemId).first();
+     FROM jobs WHERE item_id=? AND kind NOT IN ('listing','evidence')`).bind(itemId).first();
   const item = await getItem(env, itemId);
   if (!item) return;
   let st = 'done';
@@ -297,7 +301,8 @@ async function applyListing(env, job, item, data) {
 }
 
 // ---------- the worker loop ----------
-async function markItemError(env, itemId, kind, msg) {
+async function markItemError(env, itemId, kind, msg, job = null) {
+  if (kind === 'evidence') { if (job) await evidenceFailed(env, job, msg); return; }
   if (kind === 'listing') return;
   await env.DB.prepare(`UPDATE items SET research_error=?, updated_at=? WHERE id=?`).bind(msg, Date.now(), itemId).run();
 }
@@ -310,8 +315,9 @@ async function markUncertain(env, job, reason) {
   if (!r.meta || r.meta.changes !== 1) return;
   const prior = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE item_id=? AND kind=? AND state='uncertain'`).bind(job.item_id, job.kind).first();
   const item = await getItem(env, job.item_id);
-  if (item && prior.n <= MAX_UNCERTAIN_RETRIES) await enqueue(env, item, job.kind, { delayMs: 60000 });
-  else if (item) await markItemError(env, item.id, job.kind, 'Connection problems with OpenAI. Tap Retry.');
+  const again = job.kind === 'evidence' ? { delayMs: 60000, platform: job.platform } : { delayMs: 60000 };
+  if (item && prior.n <= MAX_UNCERTAIN_RETRIES) await enqueue(env, item, job.kind, again);
+  else if (item) await markItemError(env, item.id, job.kind, 'Connection problems with OpenAI. Tap Retry.', job);
   if (item && job.kind !== 'listing') await setResearchState(env, item.id);
 }
 
@@ -322,7 +328,7 @@ async function submitQueued(env, origin, s, budget) {
   const now = Date.now();
   const { results } = await env.DB.prepare(
     `SELECT * FROM jobs WHERE state IN ('queued','blocked') AND next_check_at<=?
-     ORDER BY CASE kind WHEN 'identify' THEN 0 WHEN 'research' THEN 1 ELSE 2 END, created_at LIMIT 20`
+     ORDER BY CASE kind WHEN 'identify' THEN 0 WHEN 'research' THEN 1 WHEN 'evidence' THEN 1 ELSE 2 END, created_at LIMIT 20`
   ).bind(now).all();
   for (const job of results) {
     if (slots <= 0 || budget.calls >= OPENAI_CALLS_PER_RUN) break;
@@ -330,16 +336,25 @@ async function submitQueued(env, origin, s, budget) {
     if (!item) { await env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE id=?`).bind(now, job.id).run(); continue; }
     if (job.kind === 'listing') {
       // Write listings from finished research, not half-finished research.
-      const busy = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE item_id=? AND kind!='listing' AND state IN ('queued','submitted','finishing')`).bind(item.id).first();
+      const busy = await env.DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE item_id=? AND kind NOT IN ('listing','evidence') AND state IN ('queued','submitted','finishing')`).bind(item.id).first();
       if (busy.n) continue;
     }
-    let req;
+    let req, shotCount = 0;
     try {
       const members = item.kind === 'bundle' ? await bundleMembers(env, item.id) : null;
       if (job.kind === 'identify') {
         if (item.kind === 'bundle') throw new Error('Lots are not identified from photos');
         req = buildIdentifyRequest(env, item, await photoUrls(env, item.id, origin), s);
       } else if (job.kind === 'research') req = buildResearchRequest(env, item, s, members);
+      else if (job.kind === 'evidence') {
+        const ses = await env.DB.prepare(`SELECT * FROM research_sessions WHERE id=? AND item_id=?`).bind(job.platform, item.id).first();
+        if (!ses) throw new Error('Research session no longer exists');
+        const urls = await evidenceUrls(env, origin, ses.id);
+        if (!urls.length) throw new Error('No screenshots to analyze');
+        if (urls.length > 8) throw new Error('Too many screenshots (max 8). Delete some and analyze again.');
+        shotCount = urls.length;
+        req = buildEvidenceRequest(env, item, ses, urls);
+      }
       else {
         const val = parseJSON(item.ai_val), id = parseJSON(item.ai_id);
         const key = job.platform || item.chosen_platform || (val && (val.recommended || marketKey(val.recommended_platform))) || marketKey(id && id.suggested_platform) || 'ebay';
@@ -352,6 +367,7 @@ async function submitQueued(env, origin, s, budget) {
       }
     } catch (e) {
       await env.DB.prepare(`UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=?`).bind('Could not build request: ' + e.message, now, job.id).run();
+      if (job.kind === 'evidence') await evidenceFailed(env, job, e.message);
       continue;
     }
     const reserve = maxCost(req);
@@ -365,12 +381,17 @@ async function submitQueued(env, origin, s, budget) {
       const still = await env.DB.prepare(`SELECT state FROM jobs WHERE id=?`).bind(job.id).first();
       if (still && still.state === 'queued') {
         await env.DB.prepare(`UPDATE jobs SET state='blocked', updated_at=? WHERE id=?`).bind(now, job.id).run();
+        if (job.kind === 'evidence') await env.DB.prepare(`UPDATE research_sessions SET state='budget', updated_at=? WHERE id=?`).bind(now, job.platform).run();
         if (job.kind !== 'listing') await setResearchState(env, item.id);
       }
       continue;
     }
     slots--;
     budget.changed = true;
+    if (job.kind === 'evidence') {
+      await env.DB.prepare(`UPDATE research_sessions SET state='analyzing', error=NULL, analyzed_shots=?, updated_at=? WHERE id=?`).bind(shotCount, now, job.platform).run();
+      await env.DB.prepare(`UPDATE items SET updated_at=? WHERE id=?`).bind(now, item.id).run();
+    }
     if (job.kind !== 'listing') await setResearchState(env, item.id);
     budget.calls++;
     let resp;
@@ -380,14 +401,14 @@ async function submitQueued(env, origin, s, budget) {
       const st = e.status || 0;
       if (st === 429 && /quota|billing|credit/i.test(e.message)) {
         await env.DB.prepare(`UPDATE jobs SET state='failed', reserved=0, error=?, updated_at=? WHERE id=?`).bind(e.message, Date.now(), job.id).run();
-        await markItemError(env, item.id, job.kind, friendlyError(e));
+        await markItemError(env, item.id, job.kind, friendlyError(e), job);
       } else if (st === 429 && job.attempts + 1 < MAX_ATTEMPTS) {
         // Rate-limited: OpenAI did not run it. Try again later.
         await env.DB.prepare(`UPDATE jobs SET state='queued', reserved=0, updated_at=?, next_check_at=? WHERE id=?`).bind(Date.now(), Date.now() + 60000, job.id).run();
       } else if (st >= 400 && st < 500 && st !== 408 && st !== 409) {
         // Clearly rejected (bad key, bad model, bad parameter): not run, not billed. No automatic resend.
         await env.DB.prepare(`UPDATE jobs SET state='failed', reserved=0, error=?, updated_at=? WHERE id=?`).bind(e.message, Date.now(), job.id).run();
-        await markItemError(env, item.id, job.kind, friendlyError(e));
+        await markItemError(env, item.id, job.kind, friendlyError(e), job);
       } else {
         // Timeout, network drop or server error: OpenAI may or may not have started it.
         await markUncertain(env, job, 'Unclear whether OpenAI received the request: ' + (e.message || e));
@@ -427,6 +448,7 @@ async function finish(env, job, resp, s) {
         let r;
         if (job.kind === 'identify') r = await applyIdentify(env, job, item, data, s);
         else if (job.kind === 'research') r = await applyResearch(env, job, item, data, resp, s);
+        else if (job.kind === 'evidence') r = await applyEvidence(env, job, item, data);
         else r = await applyListing(env, job, item, data);
         state = 'done';
         if (r === 'superseded') err = 'Superseded by a newer result';
@@ -440,7 +462,7 @@ async function finish(env, job, resp, s) {
     .bind(state, cost, err, Date.now(), job.id).run();
   if (item) {
     await env.DB.prepare(`UPDATE items SET cost_total=cost_total+? WHERE id=?`).bind(cost, item.id).run();
-    if (state === 'failed') await markItemError(env, item.id, job.kind, ('Research failed: ' + err).slice(0, 200));
+    if (state === 'failed') await markItemError(env, item.id, job.kind, ('Research failed: ' + err).slice(0, 200), job);
     if (job.kind !== 'listing') await setResearchState(env, item.id);
     // A listing that was waiting for this research can now be written.
   }
