@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.1.2';
+const APP_VERSION = '2.2.0';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -89,6 +89,39 @@ async function api(path, opts = {}) {
   return data;
 }
 const photoSrc = (id) => `/api/photo/${id}?t=${encodeURIComponent(token)}`;
+const evSrc = (id) => `/api/evidence/${id}?t=${encodeURIComponent(token)}`;
+
+// <research-url>
+// eBay Product Research link. Matches the link the owner verified on his phone: 1095 days
+// (eBay's 3-year maximum) ending at today's midnight PACIFIC time, which is how eBay's own
+// dates are set even with tz=America/New_York. The start is computed by calendar date, so
+// daylight-saving changes can't shift it by an hour.
+function laParts(ms) {
+  const f = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+  const o = {};
+  for (const p of f.formatToParts(new Date(ms))) o[p.type] = p.value;
+  return { y: +o.year, m: +o.month, d: +o.day, h: +o.hour, mi: +o.minute, s: +o.second };
+}
+function laMidnight(y, m, d) {
+  let t = Date.UTC(y, m - 1, d, 8);
+  for (let i = 0; i < 3; i++) {
+    const p = laParts(t);
+    t -= ((p.h * 60 + p.mi) * 60 + p.s) * 1000 + (Date.UTC(p.y, p.m - 1, p.d) - Date.UTC(y, m - 1, d));
+  }
+  return t;
+}
+function productResearchUrl(keywords, nowMs = Date.now()) {
+  const p = laParts(nowMs);
+  const end = laMidnight(p.y, p.m, p.d);
+  const sd = new Date(Date.UTC(p.y, p.m - 1, p.d) - 1095 * 86400000);
+  const start = laMidnight(sd.getUTCFullYear(), sd.getUTCMonth() + 1, sd.getUTCDate());
+  const q = new URLSearchParams({
+    marketplace: 'EBAY-US', keywords: String(keywords).trim(), dayRange: '1095', endDate: String(end), startDate: String(start),
+    categoryId: '0', offset: '0', limit: '50', tabName: 'SOLD', tz: 'America/New_York'
+  });
+  return 'https://www.ebay.com/sh/research?' + q.toString();
+}
+// </research-url>
 
 // ---------------- offline-safe photo outbox (IndexedDB) ----------------
 const idb = (() => {
@@ -184,6 +217,21 @@ async function compress(file) {
   c.getContext('2d').drawImage(bmp, 0, 0, w, h);
   bmp.close && bmp.close();
   return new Promise((res) => c.toBlob((b) => res(b), 'image/jpeg', 0.82));
+}
+
+// Research screenshots keep more detail than item photos so small price text stays readable:
+// up to 2048 px (OpenAI's own "high" detail limit, so nothing is lost twice) at JPEG quality 0.92.
+async function compressEvidence(file) {
+  const MAX = 2048;
+  const bmp = await createImageBitmap(file);
+  const tall = bmp.height / Math.max(1, bmp.width) > 3;
+  const scale = Math.min(1, MAX / Math.max(bmp.width, bmp.height));
+  const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  bmp.close && bmp.close();
+  const blob = await new Promise((res) => c.toBlob((b) => res(b), 'image/jpeg', 0.92));
+  return { blob, tall, w, h };
 }
 
 // ---------------- batch camera (stays open: shoot item after item) ----------------
@@ -325,6 +373,7 @@ async function handleFiles(files) {
 }
 $('#camInput').addEventListener('change', (e) => handleFiles([...e.target.files]));
 $('#galInput').addEventListener('change', (e) => handleFiles([...e.target.files]));
+$('#evInput').addEventListener('change', (e) => addEvidence([...e.target.files]));
 
 // ---------------- helpers ----------------
 function toast(msg, ms = 2600, retry) {
@@ -712,6 +761,7 @@ async function renderItem(id) {
       ${net != null ? `<div class="small">≈ <b>${money(net)}</b> to you <span class="muted">(estimate, at the expected sale price${mo && mo.expected != null ? ` ~${money(mo.expected)}` : ''})</span></div>` : ''}
       ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
 
+    ${ebayLine(it)}
     ${decideButtons(it)}
     ${doneButtons(it)}
     ${!lot && !it.bundle_id && (it.bundle_hint || (val && val.sell_mode === 'bundle')) && it.status === 'new' ? '<div class="banner info">💡 Probably worth bundling with similar items (see "Bundle ideas").</div>' : ''}
@@ -736,6 +786,11 @@ async function renderItem(id) {
       </div>` : '<p class="muted small">No price yet.</p>'}
       ${val && val.comparison ? comparisonCard(it) : (val || (it.identified && !lot) ? `<button class="full" data-act="run" data-kind="research" style="margin:8px 0">📊 Compare marketplaces (one AI request, a few cents)</button>` : '')}
     </details>` : ''}
+
+    <details data-k="ebay" open>
+      <summary>📈 eBay sold research${ebayCount(it)}</summary>
+      ${ebaySection(it)}
+    </details>
 
     ${!lot && decidedOther ? `<details data-k="cond"><summary>Condition</summary>${conditionBlock(it, canWork)}</details>` : ''}
     ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length && ['new', 'ready'].includes(it.status) ? `<details data-k="bundle"><summary>Bundle ideas (${it.suggestions.length})</summary>${suggestSection(it)}</details>` : ''}
@@ -943,6 +998,124 @@ function shortPlatform(p) {
   return (w || 'MARKETPLACE').toUpperCase();
 }
 
+// ---------------- eBay Product Research evidence ----------------
+// Observed sales (from the owner's screenshots) and the AI's recommendation are shown apart,
+// and never replace the preliminary estimate or the online research above.
+const latestResult = (it) => (it.research_sessions || []).find((x) => x.result) || null;
+function ebayCount(it) {
+  const r = latestResult(it);
+  if (!r) return '';
+  return r.result.level === 'none' ? ' · no exact sale' : ` · ${r.result.observed.exact_sales} sale${r.result.observed.exact_sales === 1 ? '' : 's'}`;
+}
+function ebayLine(it) {
+  const r = latestResult(it);
+  if (!r) return '';
+  const o = r.result.observed;
+  if (r.result.level === 'none') return `<div class="banner warn small">📈 eBay sold evidence: <b>no exact sale found</b> (${esc(r.keywords)}). No eBay-based value.</div>`;
+  return `<div class="banner info small">📈 eBay sold evidence: <b>${o.exact_sales} exact sale${o.exact_sales === 1 ? '' : 's'}, ${range(o.low, o.high)}</b>${r.result.level === 'limited' ? ' · limited evidence' : ''} <span class="muted">(item price, shipping separate)</span></div>`;
+}
+function defaultKeywords(it) {
+  const ss = it.research_sessions || [];
+  if (ss.length) return ss[0].keywords;
+  const idr = it.ai_id || {};
+  const t = it.user_title || idr.short_name || (it.identified ? it.title : '') || '';
+  return t.replace(/["“”]/g, '').trim();
+}
+function sesState(x) {
+  const n = x.shots.length;
+  switch (x.state) {
+    case 'queued': case 'analyzing': return '<span class="spin">⏳</span> Reading your screenshots…';
+    case 'budget': return '⏸ Waiting: this month\'s AI budget is used up (Settings).';
+    case 'failed': return `⚠️ ${esc(x.error || 'Analysis failed')} <button class="chip" data-act="evanalyze" data-sid="${x.id}">Retry</button>`;
+    case 'done': return n > x.analyzed_shots ? `${n - x.analyzed_shots} new screenshot(s) since the analysis. <button class="chip" data-act="evanalyze" data-sid="${x.id}">Analyze again</button>` : '';
+    default: return n ? `${n} screenshot(s) ready. <button class="chip" data-act="evanalyze" data-sid="${x.id}">Analyze</button>` : 'Take screenshots of the Sold results, then tap <b>Add screenshots</b>.';
+  }
+}
+function evRow(r, kind) {
+  const n = r.total_sold && r.total_sold > 1 ? ` · <b>${r.total_sold} sold</b> (avg)` : '';
+  const ship = r.shipping == null ? 'shipping not shown' : r.shipping === 0 ? 'free shipping' : `+${money2c(r.shipping)} shipping`;
+  return `<div class="ev"><b>${r.price == null ? 'price unreadable' : money2c(r.price)}</b>${n} · <span class="muted">${ship}${r.format ? ' · ' + esc(r.format) : ''}${r.last_sold ? ' · ' + esc(r.last_sold) : ''}${r.condition ? ' · ' + esc(r.condition) : ''}</span><br>
+    ${esc(r.title)} <span class="muted">(screenshot ${r.shot})</span>
+    ${kind !== 'exact' && r.reason ? `<div class="muted">${kind === 'near' ? 'Different: ' : ''}${esc(r.reason)}</div>` : ''}
+    ${r.flag ? `<div class="muted">⚠️ ${esc(r.flag)}</div>` : ''}</div>`;
+}
+function evResult(x) {
+  const r = x.result, o = r.observed;
+  let h = `<div class="muted small">Search: <b>${esc(x.keywords)}</b> · analyzed ${new Date(x.result_at).toLocaleString()} · ${r.shots} screenshot(s)</div>`;
+  if (r.page_check && r.page_check.looks_like_product_research_sold === false) h += `<div class="banner warn small">These screenshots may not be the Product Research <b>Sold</b> tab. Check them before relying on this.</div>`;
+  if (r.level === 'none') h += `<div class="banner warn"><b>Insufficient evidence:</b> no exact sale of this item in the screenshots. JunkSort gives no eBay-based value.</div>`;
+  else h += `<div class="banner ${r.level === 'limited' ? 'warn' : 'info'}"><b>${r.level === 'limited' ? 'Limited evidence: 1 verified sale' : `${o.exact_sales} exact sales`}</b> (${o.exact_rows} result row${o.exact_rows === 1 ? '' : 's'})<br>
+    Sold for <b>${range(o.low, o.high)}</b>${o.exact_rows > 1 ? ` · median ${money(o.median)}` : ''} <span class="muted">(item price)</span><br>
+    <span class="small">Shipping, separate: ${o.shipping_low == null ? 'not shown' : o.shipping_low === o.shipping_high ? money2c(o.shipping_low) : `${money2c(o.shipping_low)}–${money2c(o.shipping_high)}`}</span></div>`;
+  if (r.exact.length) h += `<b class="small">Observed exact sales</b>${r.exact.map((e) => evRow(e, 'exact')).join('')}`;
+  if (r.exact_unreadable.length) h += `<b class="small">Exact matches with unreadable prices (not counted)</b>${r.exact_unreadable.map((e) => evRow(e, 'exact')).join('')}`;
+  if (r.recommendation) {
+    const rc = r.recommendation;
+    h += `<div class="summary" style="border:1px dashed var(--line);border-radius:12px;padding:8px 10px"><b>AI recommendation</b> <span class="muted small">(an opinion based on the sales above, not a sale)</span>
+      <div>Quick sale <b>${money(rc.quick_sale)}</b> · List at <b>${money(rc.list_price)}</b> · ${esc(rc.confidence)} confidence</div>
+      <div class="muted small">${esc(rc.reasoning)}</div></div>`;
+  } else if (r.ai_recommendation_withheld) h += `<p class="muted small">The AI suggested a price, but with no exact sale JunkSort does not show one.</p>`;
+  if (r.near.length) h += `<b class="small">Similar but not the same (not counted)</b>${r.near.map((e) => evRow(e, 'near')).join('')}`;
+  if (r.unrelated.length) h += `<details><summary class="small">Unrelated results ignored (${r.unrelated.length})</summary>${r.unrelated.map((e) => evRow(e, 'unrelated')).join('')}</details>`;
+  if (r.overlaps_removed) h += `<p class="muted small">${r.overlaps_removed} row(s) appeared twice because screenshots overlapped and were counted once.</p>`;
+  if (r.page_average && r.page_average.avg_sold_price != null) h += `<p class="muted small">eBay's page average ${money2c(r.page_average.avg_sold_price)} is not used: it mixes in other items.</p>`;
+  if (r.notes) h += `<p class="small">📝 ${esc(r.notes)}</p>`;
+  if (r.suggested_keywords) h += `<button class="full" data-act="ebaykw" data-kw="${esc(r.suggested_keywords)}">🔎 Search again with: ${esc(r.suggested_keywords)}</button>`;
+  return h;
+}
+function ebaySection(it) {
+  const ss = it.research_sessions || [];
+  const cur = ss[0] || null;
+  const shown = latestResult(it);
+  let h = '';
+  if (shown) h += evResult(shown);
+  if (cur && cur !== shown) h += `<div class="small" style="margin-top:8px"><b>Latest search:</b> ${esc(cur.keywords)}</div>`;
+  if (cur) {
+    if (cur.shots.length) h += `<div class="strip">${cur.shots.map((p) => `<div class="thumb"><img src="${evSrc(p.id)}" data-act="evshot" data-eid="${p.id}" alt=""></div>`).join('')}</div>`;
+    const st = sesState(cur);
+    if (st) h += `<div class="small" style="margin:6px 0">${st}</div>`;
+  }
+  h += `<label>Search keywords</label><input id="ebkw" type="text" value="${esc(defaultKeywords(it))}" placeholder="e.g. Wonder Woman Weather Wizard coloring book">
+    <div class="muted small">Short and exact works best: every word must be in the eBay title. Put a minus in front of a word to exclude it, e.g. <i>-lot -reprint</i>.</div>
+    <button class="primary full" data-act="ebayopen" style="margin-top:8px">🔎 Open eBay Product Research</button>
+    ${cur ? `<button class="full" data-act="evadd" data-sid="${cur.id}" style="margin-top:8px">📎 Add screenshots${cur.shots.length ? ` (${cur.shots.length} so far)` : ''}</button>` : ''}
+    <div class="muted small">Opens eBay in your browser, where you're signed in. Take 1–3 normal screenshots of the <b>Sold</b> results (up to 8), then add them here. JunkSort never signs in to eBay or reads it by itself.</div>`;
+  if (ss.length > 1) {
+    h += `<details><summary class="small">All searches for this item (${ss.length})</summary>${ss.map((x) => `<div class="ev small"><b>${esc(x.keywords)}</b> · ${new Date(x.created_at).toLocaleDateString()} · ${x.shots.length} screenshot(s)${x.result ? ` · ${x.result.level === 'none' ? 'no exact sale' : x.result.observed.exact_sales + ' sale(s) ' + range(x.result.observed.low, x.result.observed.high)}` : ''}
+      <button class="chip" data-act="evdelses" data-sid="${x.id}">Delete</button></div>`).join('')}</details>`;
+  } else if (cur) h += `<button class="full" data-act="evdelses" data-sid="${cur.id}" style="margin-top:8px;color:var(--red)">Delete this search and its screenshots</button>`;
+  return h;
+}
+
+let evTarget = null; // research session receiving the next screenshots
+async function addEvidence(files) {
+  const it = current, sid = evTarget; evTarget = null;
+  if (!it || !sid || !files.length) return;
+  const ses = (it.research_sessions || []).find((x) => x.id === sid);
+  const room = 8 - (ses ? ses.shots.length : 0);
+  if (room <= 0) return toast('This search already has 8 screenshots. Delete some first.');
+  if (files.length > room) { toast(`Only the first ${room} screenshot(s) were added (max 8).`); files = files.slice(0, room); }
+  let ok = 0, tall = false; const failed = [];
+  for (let i = 0; i < files.length; i++) {
+    toast(`Uploading screenshot ${i + 1} of ${files.length}…`, 20000);
+    try {
+      const c = await compressEvidence(files[i]); tall = tall || c.tall;
+      const r = await fetch(`/api/items/${it.id}/evidence/${uuid()}?session=${encodeURIComponent(sid)}`, {
+        method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/jpeg' }, body: c.blob
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+      ok++;
+    } catch (e) { failed.push(e.message); }
+  }
+  if (ok) {
+    try { const r = await api(`/api/research/${sid}/analyze`, { method: 'POST' }); current = r.item; } catch (e) { toast(e.message); }
+  }
+  if (failed.length) toast(`${failed.length} screenshot(s) did not upload (${failed[0]}). They are still in your Gallery; add them again.`, 9000);
+  else if (tall) toast('Added. Very tall (scrolling) screenshots may be too small to read; normal screenshots work best.', 7000);
+  else toast(ok === 1 ? 'Screenshot added. Reading it…' : `${ok} screenshots added. Reading them…`);
+  await refresh(true); render(); schedule();
+}
+
 function researchDetails(it) {
   const val = it.ai_val, idr = it.ai_id;
   let h = '';
@@ -1040,7 +1213,7 @@ function renderSettings() {
 
     <div class="card stack">
       <b>Backup &amp; restore</b>
-      <div class="muted small">${S.items.length} items · ${S.storage.photos} photos · ${gb.toFixed(2)} GB of ${S.storage.limitGB} GB safety limit. Your data lives in your private Cloudflare database and photo storage; a backup is a ZIP with everything (inventory + photos) you can keep on your phone or Google Drive.</div>
+      <div class="muted small">${S.items.length} items · ${S.storage.photos} photos${S.storage.screenshots ? ` · ${S.storage.screenshots} research screenshots` : ''} · ${gb.toFixed(2)} GB of ${S.storage.limitGB} GB safety limit. Your data lives in your private Cloudflare database and photo storage; a backup is a ZIP with everything (inventory + photos) you can keep on your phone or Google Drive.</div>
       <button class="full" data-act="backup">⬇️ Download backup ZIP</button>
       <button class="full" data-act="restore">⬆️ Restore from backup ZIP</button>
       <div id="bk" class="muted small"></div>
@@ -1547,11 +1720,12 @@ async function backup() {
   const out = $('#bk');
   try {
     out.textContent = 'Collecting inventory…';
-    let offset = 0, items = [], photos = [], settings = null, exported_at = null, schema_version = null;
+    let offset = 0, items = [], photos = [], settings = null, exported_at = null, schema_version = null, sessions = [], evidence = [];
     while (offset != null) {
       const page = await api('/api/export?offset=' + offset);
       if (page.settings) { settings = page.settings; exported_at = page.exported_at; schema_version = page.schema_version; }
       items = items.concat(page.items); photos = photos.concat(page.photos);
+      sessions = sessions.concat(page.research_sessions || []); evidence = evidence.concat(page.evidence || []);
       offset = page.next;
     }
     const parse = (v) => (typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return null; } })() : v);
@@ -1577,7 +1751,21 @@ async function backup() {
       }
       if (!ok) missing.push(p);
     }
-    await zw.add('inventory.json', JSON.stringify({ app: 'JunkSort', schema_version, exported_at, settings, items, photos, missing_photos: missing.map((m) => m.id) }, null, 1));
+    // eBay research screenshots: their own folder, never mixed with item photos.
+    let j = 0;
+    for (const e of evidence) {
+      j++; out.textContent = `Adding research screenshots ${j} of ${evidence.length}…`;
+      let ok = false;
+      for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+        try {
+          const r = await fetch(evSrc(e.id));
+          if (r.ok) { await zw.add(`evidence/${e.item_id}/${e.session_id}/${String(e.pos).padStart(2, '0')}_${e.id}.jpg`, await r.blob()); ok = true; }
+        } catch (err) { /* retry */ }
+      }
+      if (!ok) missing.push({ ...e, evidence: true });
+    }
+    for (const x of sessions) x.result = typeof x.result === 'string' ? (() => { try { return JSON.parse(x.result); } catch { return null; } })() : x.result;
+    await zw.add('inventory.json', JSON.stringify({ app: 'JunkSort', schema_version, exported_at, settings, items, photos, research_sessions: sessions, evidence, missing_photos: missing.map((m) => m.id) }, null, 1));
     await zw.add('inventory.csv', csvRows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n'));
     if (missing.length) await zw.add('MISSING-PHOTOS.txt', `This backup is INCOMPLETE: ${missing.length} photo(s) could not be downloaded.\r\n` + missing.map((m) => m.id).join('\r\n'));
     const blob = zw.finish();
@@ -1587,8 +1775,8 @@ async function backup() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     out.innerHTML = missing.length
-      ? `<b style="color:var(--red)">Backup INCOMPLETE:</b> ${missing.length} of ${photos.length} photos could not be downloaded. Check your connection and run the backup again.`
-      : `Backup saved to Downloads: ${items.length} items, ${photos.length} photos (${(blob.size / 1024 ** 2).toFixed(1)} MB). Keep a copy somewhere safe, e.g. Google Drive.`;
+      ? `<b style="color:var(--red)">Backup INCOMPLETE:</b> ${missing.length} of ${photos.length + evidence.length} photos/screenshots could not be downloaded. Check your connection and run the backup again.`
+      : `Backup saved to Downloads: ${items.length} items, ${photos.length} photos${evidence.length ? `, ${evidence.length} research screenshots` : ''} (${(blob.size / 1024 ** 2).toFixed(1)} MB). Keep a copy somewhere safe, e.g. Google Drive.`;
   } catch (e) { out.textContent = 'Backup failed, nothing was saved: ' + e.message; }
 }
 
@@ -1601,7 +1789,9 @@ async function uploadRestorePhotos(list, out) {
     let done = false, why = '';
     for (let attempt = 0; attempt < 3 && !done; attempt++) {
       try {
-        const r = await fetch(`/api/items/${e.itemId}/photos/${e.photoId}?restore=1&pos=${e.pos}`, {
+        const r = await fetch(e.sessionId
+          ? `/api/items/${e.itemId}/evidence/${e.photoId}?restore=1&session=${encodeURIComponent(e.sessionId)}&pos=${e.pos}`
+          : `/api/items/${e.itemId}/photos/${e.photoId}?restore=1&pos=${e.pos}`, {
           method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/jpeg' }, body: await e.entry.blob()
         });
         if (r.ok) done = true;
@@ -1628,10 +1818,15 @@ async function restore(file) {
       const r = await api('/api/import', { method: 'POST', json: { items: data.items.slice(i, i + 50), settings: i === 0 ? data.settings : undefined } });
       added += r.added; updated += r.updated; skipped += r.skipped;
     }
+    // Research sessions (2.2+ backups) before their screenshots.
+    const ses = data.research_sessions || [];
+    for (let i = 0; i < ses.length; i += 100) await api('/api/import', { method: 'POST', json: { items: [], research_sessions: ses.slice(i, i + 100) } });
     const list = [];
     for (const e of entries) {
       const m = e.name.match(/^photos\/([^/]+)\/(\d+)_([^/]+)\.jpg$/i);
       if (m) list.push({ itemId: m[1], pos: parseInt(m[2], 10), photoId: m[3], entry: e });
+      const v = e.name.match(/^evidence\/([^/]+)\/([^/]+)\/(\d+)_([^/]+)\.jpg$/i);
+      if (v) list.push({ itemId: v[1], sessionId: v[2], pos: parseInt(v[3], 10), photoId: v[4], entry: e });
     }
     const res = await uploadRestorePhotos(list, out);
     restoreFailed = res.failed;
@@ -1785,6 +1980,40 @@ async function handleAction(e, el) {
           <button class="full" data-act="delphoto" data-pid="${pid}" style="color:var(--red)">Delete photo</button>
           <button class="full" data-act="closesheet">Close</button></div>`);
         return;
+      }
+      case 'ebayopen': {
+        const kw = ($('#ebkw') && $('#ebkw').value || '').trim();
+        if (!kw) return toast('Enter search keywords first');
+        const cur = (it.research_sessions || [])[0];
+        // Reuse a search that has no screenshots yet and the same keywords; otherwise start a new one.
+        const sid = cur && !cur.shots.length && !cur.result && cur.keywords === kw ? cur.id : uuid();
+        const link = productResearchUrl(kw);
+        window.open(link, '_blank', 'noopener'); // opened first, inside the tap, so the browser allows it
+        try { const r = await api(`/api/items/${it.id}/research`, { method: 'POST', json: { id: sid, keywords: kw, url: link } }); current = r.item; render(); }
+        catch (e) { toast(e.message); }
+        return;
+      }
+      case 'ebaykw': { const inp = $('#ebkw'); if (inp) { inp.value = el.dataset.kw; inp.focus(); } return toast('Keywords updated. Tap "Open eBay Product Research".'); }
+      case 'evadd': evTarget = el.dataset.sid; $('#evInput').value = ''; return $('#evInput').click();
+      case 'evanalyze': {
+        try { const r = await api(`/api/research/${el.dataset.sid}/analyze`, { method: 'POST' }); current = r.item; toast('Reading your screenshots…'); }
+        catch (e) { toast(e.message); }
+        render(); schedule(); return;
+      }
+      case 'evdelses': {
+        if (!confirm('Delete this search and its screenshots? Its results are removed too.')) return;
+        const r = await api(`/api/research/${el.dataset.sid}`, { method: 'DELETE' }); current = r.item; return render();
+      }
+      case 'evshot': {
+        const eid = el.dataset.eid;
+        sheet(`<img src="${evSrc(eid)}" style="width:100%;border-radius:12px" alt="">
+          <div class="stack"><button class="full" data-act="evdelshot" data-eid="${eid}" style="color:var(--red)">Delete screenshot</button>
+          <button class="full" data-act="closesheet">Close</button></div>`);
+        return;
+      }
+      case 'evdelshot': {
+        sheet(null);
+        const r = await api(`/api/evidence/${el.dataset.eid}`, { method: 'DELETE' }); current = r.item; toast('Screenshot deleted. Tap Analyze again to update the results.'); return render();
       }
       case 'view': {
         sheet(null);
