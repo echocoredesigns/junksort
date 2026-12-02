@@ -2,7 +2,7 @@
 // The schema is created/upgraded automatically on first request, so there is
 // no separate "run migrations" step for the owner to perform.
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const MIGRATIONS = {
   1: [
@@ -138,6 +138,42 @@ async function migrateV3(env) {
   ]);
 }
 
+// Version 4 (JunkSort 2.2): eBay Product Research evidence. Two NEW tables only; nothing
+// existing is altered or removed, so 2.1.x keeps working on a v4 database (rollback-safe).
+//   research_sessions: one per "Open eBay Product Research" tap (keywords, link, AI analysis)
+//   evidence: the owner's screenshots for a session, stored in R2 under evidence/... and
+//             kept completely separate from item photos (never identified, exported or listed).
+async function migrateV4(env) {
+  await env.DB.batch([
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS research_sessions (
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL,
+      keywords TEXT NOT NULL,
+      url TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      state TEXT NOT NULL DEFAULT 'open',
+      error TEXT,
+      result TEXT,
+      result_at INTEGER,
+      analyzed_shots INTEGER NOT NULL DEFAULT 0
+    )`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS rs_item ON research_sessions(item_id, created_at)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS evidence (
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      pos INTEGER NOT NULL DEFAULT 0,
+      r2_key TEXT NOT NULL,
+      bytes INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    )`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS ev_item ON evidence(item_id)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS ev_session ON evidence(session_id, pos)`),
+    env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')`)
+  ]);
+}
+
 async function migrateV2(env) {
   for (const [table, col, def] of V2_COLUMNS) {
     if ((await columnsOf(env, table)).has(col)) continue;
@@ -179,6 +215,7 @@ async function runMigrations(env) {
     const next = current + 1;
     if (next === 2) { await migrateV2(env); current = 2; continue; }
     if (next === 3) { await migrateV3(env); current = 3; continue; }
+    if (next === 4) { await migrateV4(env); current = 4; continue; }
     const stmts = MIGRATIONS[next].map((s) => env.DB.prepare(s));
     stmts.push(env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).bind(String(next)));
     await env.DB.batch(stmts);

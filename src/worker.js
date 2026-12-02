@@ -1,6 +1,7 @@
 // JunkSort backend: one Cloudflare Worker serving the phone app and its API.
 import { ensureSchema, getSettings, saveSettings, getMeta, setMeta, parseJSON, SCHEMA_VERSION } from './db.js';
-import { login, checkToken, checkPhotoSig } from './auth.js';
+import { login, checkToken, checkPhotoSig, checkEvidenceSig } from './auth.js';
+import { sessionsFor, evidenceCleanup } from './evidence.js';
 import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState, bundleMembers, allListings, mainOption, cancelResale } from './jobs.js';
 import { MARKETS, marketKey } from './markets.js';
 
@@ -100,7 +101,8 @@ async function fullItem(env, itemId) {
     listings, listing: null,
     user_title: it.user_title, user_notes: it.user_notes, works: it.works,
     decided_at: it.decided_at, sold_at: it.sold_at, done_at: it.done_at, archived_at: it.archived_at, cost_total: it.cost_total,
-    needs_info: !!it.needs_info, photo_list: photos, jobs, members, suggestions, bundle
+    needs_info: !!it.needs_info, photo_list: photos, jobs, members, suggestions, bundle,
+    research_sessions: await sessionsFor(env, itemId)
   };
 }
 
@@ -129,9 +131,15 @@ async function state(env, since) {
   await tidyLots(env);
   const { results } = await env.DB.prepare(`SELECT ${LIST_COLS} FROM items ORDER BY num DESC`).all();
   const storage = await env.DB.prepare(`SELECT COALESCE(SUM(bytes),0) AS b, COUNT(*) AS n FROM photos`).first();
+  const evs = await env.DB.prepare(`SELECT COALESCE(SUM(bytes),0) AS b, COUNT(*) AS n FROM evidence`).first();
   out.items = results.map(listEntry);
-  out.storage = { bytes: storage.b, photos: storage.n, limitGB: Number(env.STORAGE_LIMIT_GB || 8) };
+  out.storage = { bytes: storage.b + evs.b, photos: storage.n, screenshots: evs.n, limitGB: Number(env.STORAGE_LIMIT_GB || 8) };
   return out;
+}
+
+// Everything JunkSort keeps in R2 (item photos + research screenshots), for the safety limit.
+async function storedBytes(env) {
+  return env.DB.prepare(`SELECT (SELECT COALESCE(SUM(bytes),0) FROM photos) + (SELECT COALESCE(SUM(bytes),0) FROM evidence) AS b`).first();
 }
 
 const touch = (env, itemId) => env.DB.prepare(`UPDATE items SET updated_at=? WHERE id=?`).bind(Date.now(), itemId).run();
@@ -160,7 +168,7 @@ async function uploadPhoto(env, ctx, request, itemId, photoId, url, origin) {
     if (await env.DB.prepare(`SELECT id FROM deleted WHERE id=?`).bind(itemId).first()) return err('This item was deleted.', 410);
   }
 
-  const used = await env.DB.prepare(`SELECT COALESCE(SUM(bytes),0) AS b FROM photos`).first();
+  const used = await storedBytes(env);
   const limit = Number(env.STORAGE_LIMIT_GB || 8) * 1024 ** 3;
   if (used.b + len > limit) return err(`Photo storage safety limit (${env.STORAGE_LIMIT_GB || 8} GB) reached. Delete old photos or raise STORAGE_LIMIT_GB.`, 507);
 
@@ -551,7 +559,9 @@ async function resetStep(env) {
     const qs = ids.map(() => '?').join(',');
     const { results: ph } = await env.DB.prepare(`SELECT r2_key FROM photos WHERE item_id IN (${qs})`).bind(...ids).all();
     for (let i = 0; i < ph.length; i += 500) await env.PHOTOS.delete(ph.slice(i, i + 500).map((p) => p.r2_key));
+    const evDel = await evidenceCleanup(env, ids);
     await env.DB.batch([
+      ...evDel,
       env.DB.prepare(`DELETE FROM photos WHERE item_id IN (${qs})`).bind(...ids),
       env.DB.prepare(`DELETE FROM items WHERE id IN (${qs})`).bind(...ids),
       ...ids.map((id) => env.DB.prepare(`INSERT OR REPLACE INTO deleted (id, at) VALUES (?, ?)`).bind(id, now))
@@ -562,6 +572,10 @@ async function resetStep(env) {
     // Leftover photo records without an item (should not exist) are cleaned too.
     const { results: orphans } = await env.DB.prepare(`SELECT r2_key FROM photos LIMIT 500`).all();
     if (orphans.length) { await env.PHOTOS.delete(orphans.map((p) => p.r2_key)); await env.DB.prepare(`DELETE FROM photos`).run(); }
+    // Same for research screenshots/sessions left without an item.
+    const { results: evOrph } = await env.DB.prepare(`SELECT r2_key FROM evidence LIMIT 500`).all();
+    if (evOrph.length) await env.PHOTOS.delete(evOrph.map((p) => p.r2_key));
+    await env.DB.batch([env.DB.prepare(`DELETE FROM evidence`), env.DB.prepare(`DELETE FROM research_sessions`)]);
     await setMeta(env, 'reset_state', '');
     await setMeta(env, 'needs_summary_refresh', '');
     await refreshBudget(env);
@@ -636,8 +650,10 @@ async function deleteItem(env, itemId) {
   }
   const { results } = await env.DB.prepare(`SELECT r2_key FROM photos WHERE item_id=?`).bind(itemId).all();
   if (results.length) await env.PHOTOS.delete(results.map((r) => r.r2_key));
+  const evDel = await evidenceCleanup(env, [itemId]); // research screenshots + sessions
   // Job rows are kept on purpose: they are the spending record for the monthly budget.
   await env.DB.batch([
+    ...evDel,
     env.DB.prepare(`DELETE FROM photos WHERE item_id=?`).bind(itemId),
     env.DB.prepare(`UPDATE jobs SET state='canceled' WHERE item_id=? AND state IN ('queued','blocked')`).bind(itemId),
     env.DB.prepare(`DELETE FROM items WHERE id=?`).bind(itemId),
@@ -683,7 +699,21 @@ async function importBackup(env, body) {
     exists ? updated++ : added++;
   }
   if (body.settings && typeof body.settings === 'object') await saveSettings(env, body.settings);
-  return json({ ok: true, added, updated, skipped });
+  // Research sessions (eBay evidence) from a 2.2+ backup; screenshots are uploaded separately.
+  let sessions = 0;
+  for (const r of (Array.isArray(body.research_sessions) ? body.research_sessions.slice(0, 500) : [])) {
+    if (!r || !/^[A-Za-z0-9-]{8,64}$/.test(r.id || '') || !/^[A-Za-z0-9-]{8,64}$/.test(r.item_id || '')) continue;
+    const res = typeof r.result === 'object' && r.result ? JSON.stringify(r.result) : (r.result || null);
+    const st = ['queued', 'analyzing', 'budget'].includes(r.state) ? (res ? 'done' : 'open') : (r.state || 'open');
+    const q = await env.DB.prepare(
+      `INSERT OR REPLACE INTO research_sessions (id, item_id, keywords, url, created_at, updated_at, state, error, result, result_at, analyzed_shots)
+       SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM items WHERE id=?)
+         AND COALESCE((SELECT updated_at FROM research_sessions WHERE id=?), 0) <= ?`
+    ).bind(r.id, r.item_id, String(r.keywords || '').slice(0, 300), r.url || null, r.created_at || Date.now(), r.updated_at || Date.now(),
+      st, r.error || null, res, r.result_at || null, r.analyzed_shots || 0, r.item_id, r.id, r.updated_at || Date.now()).run();
+    if (q.meta && q.meta.changes) sessions++;
+  }
+  return json({ ok: true, added, updated, skipped, sessions });
 }
 
 // Exported in pages so each request stays small (Cloudflare free plan CPU limit).
@@ -695,12 +725,122 @@ async function exportPage(env, offset) {
     const { results } = await env.DB.prepare(`SELECT id, item_id, pos, bytes, created_at FROM photos WHERE item_id IN (${ids.map(() => '?').join(',')}) ORDER BY item_id, pos`).bind(...ids).all();
     photos = results;
   }
+  let research_sessions = [], evidence = [];
+  if (ids.length) {
+    const qs = ids.map(() => '?').join(',');
+    research_sessions = (await env.DB.prepare(`SELECT * FROM research_sessions WHERE item_id IN (${qs})`).bind(...ids).all()).results;
+    evidence = (await env.DB.prepare(`SELECT id, item_id, session_id, pos, bytes, created_at FROM evidence WHERE item_id IN (${qs}) ORDER BY session_id, pos`).bind(...ids).all()).results;
+  }
   const total = await env.DB.prepare(`SELECT COUNT(*) AS n FROM items`).first();
   return json({
     app: 'JunkSort', schema_version: SCHEMA_VERSION, exported_at: new Date().toISOString(),
     settings: offset === 0 ? await getSettings(env) : undefined,
-    items, photos, total: total.n, next: offset + items.length < total.n ? offset + items.length : null
+    items, photos, research_sessions, evidence, total: total.n, next: offset + items.length < total.n ? offset + items.length : null
   });
+}
+
+// ----- eBay Product Research evidence (2.2) -----
+// A session is created when the owner taps "Open eBay Product Research" for an item. The phone
+// makes the id, so the link opens instantly; creating the same session twice is harmless.
+async function createSession(env, itemId, body) {
+  const sid = String(body.id || '');
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(sid)) return err('Bad id');
+  const kw = String(body.keywords || '').trim().slice(0, 300);
+  if (!kw) return err('Enter search keywords first');
+  const link = String(body.url || '');
+  if (link && !/^https:\/\/www\.ebay\.com\/sh\/research\?/.test(link)) return err('Bad link');
+  const now = Date.now();
+  const r = await env.DB.prepare(
+    `INSERT OR IGNORE INTO research_sessions (id, item_id, keywords, url, created_at, updated_at, state)
+     SELECT ?, ?, ?, ?, ?, ?, 'open' WHERE EXISTS (SELECT 1 FROM items WHERE id=?)`
+  ).bind(sid, itemId, kw, link || null, now, now, itemId).run();
+  if (!r.meta || !r.meta.changes) {
+    const ex = await env.DB.prepare(`SELECT item_id FROM research_sessions WHERE id=?`).bind(sid).first();
+    if (!ex || ex.item_id !== itemId) return err('Item not found', 404);
+  }
+  await touch(env, itemId);
+  return json({ ok: true, item: await fullItem(env, itemId) });
+}
+
+async function uploadEvidence(env, request, itemId, evId, url) {
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(evId)) return err('Bad id');
+  const sid = url.searchParams.get('session') || '';
+  const restore = url.searchParams.get('restore') === '1';
+  if (!restore && await getMeta(env, 'reset_state')) return err('Inventory reset in progress. Try again in a moment.', 409);
+  const len = parseInt(request.headers.get('Content-Length') || '0', 10);
+  if (len > MAX_PHOTO_BYTES) return err('Screenshot too large', 413);
+  const dup = await env.DB.prepare(`SELECT id FROM evidence WHERE id=?`).bind(evId).first();
+  if (dup) return json({ ok: true, duplicate: true });
+  const ses = await env.DB.prepare(`SELECT id FROM research_sessions WHERE id=? AND item_id=?`).bind(sid, itemId).first();
+  if (!ses) return err('This research session or item no longer exists.', 404);
+  const used = await storedBytes(env);
+  const limit = Number(env.STORAGE_LIMIT_GB || 8) * 1024 ** 3;
+  if (used.b + len > limit) return err(`Photo storage safety limit (${env.STORAGE_LIMIT_GB || 8} GB) reached.`, 507);
+  const body = await request.arrayBuffer();
+  if (body.byteLength > MAX_PHOTO_BYTES) return err('Screenshot too large', 413);
+  if (body.byteLength < 100) return err('Empty screenshot');
+  const key = `evidence/${itemId}/${evId}.jpg`;
+  await env.PHOTOS.put(key, body, { httpMetadata: { contentType: 'image/jpeg' } });
+  const posParam = url.searchParams.get('pos');
+  const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(pos),-1) AS p FROM evidence WHERE session_id=?`).bind(sid).first();
+  const pos = posParam != null ? parseInt(posParam, 10) || 0 : maxPos.p + 1;
+  const now = Date.now();
+  // Attach only if the item and session still exist right now (delete/reset may have run meanwhile).
+  const ins = await env.DB.prepare(
+    `INSERT OR IGNORE INTO evidence (id, item_id, session_id, pos, r2_key, bytes, created_at)
+     SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM items WHERE id=?) AND EXISTS (SELECT 1 FROM research_sessions WHERE id=? AND item_id=?)`
+  ).bind(evId, itemId, sid, pos, key, body.byteLength, now, itemId, sid, itemId).run();
+  if (!ins.meta || ins.meta.changes !== 1) {
+    if (!(await env.DB.prepare(`SELECT id FROM evidence WHERE id=?`).bind(evId).first())) {
+      await env.PHOTOS.delete(key);
+      return err('This research session or item no longer exists.', 404);
+    }
+  }
+  await env.DB.prepare(`UPDATE research_sessions SET updated_at=?, state=CASE WHEN state='open' THEN 'shots' ELSE state END WHERE id=?`).bind(now, sid).run();
+  await touch(env, itemId);
+  return json({ ok: true });
+}
+
+async function analyzeSession(env, ctx, sid, origin) {
+  const ses = await env.DB.prepare(`SELECT * FROM research_sessions WHERE id=?`).bind(sid).first();
+  if (!ses) return err('Not found', 404);
+  const it = await env.DB.prepare(`SELECT * FROM items WHERE id=?`).bind(ses.item_id).first();
+  if (!it) return err('Item not found', 404);
+  if (!env.OPENAI_API_KEY) return err('OpenAI key is not set up in Cloudflare yet.', 500);
+  const n = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM evidence WHERE session_id=?`).bind(sid).first()).n;
+  if (!n) return err('Add at least one screenshot first.');
+  if (n > 8) return err('Too many screenshots (max 8). Delete some first.');
+  // One analysis per session at a time; a waiting one is refreshed, never duplicated.
+  const running = await env.DB.prepare(`SELECT id FROM jobs WHERE kind='evidence' AND platform=? AND state IN ('submitted','finishing')`).bind(sid).first();
+  if (running) return err('Already analyzing these screenshots. Add more after it finishes.', 409);
+  await enqueue(env, it, 'evidence', { manual: true, platform: sid });
+  await env.DB.prepare(`UPDATE research_sessions SET state='queued', error=NULL, updated_at=? WHERE id=?`).bind(Date.now(), sid).run();
+  await touch(env, it.id);
+  ctx.waitUntil(processJobs(env, origin, { maxMs: 25000 }).catch(() => {}));
+  return json({ ok: true, item: await fullItem(env, it.id) });
+}
+
+async function deleteSession(env, sid) {
+  const ses = await env.DB.prepare(`SELECT item_id FROM research_sessions WHERE id=?`).bind(sid).first();
+  if (!ses) return json({ ok: true });
+  const { results } = await env.DB.prepare(`SELECT r2_key FROM evidence WHERE session_id=?`).bind(sid).all();
+  if (results.length) await env.PHOTOS.delete(results.map((r) => r.r2_key));
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM evidence WHERE session_id=?`).bind(sid),
+    env.DB.prepare(`DELETE FROM research_sessions WHERE id=?`).bind(sid),
+    env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE kind='evidence' AND platform=? AND state IN ('queued','blocked')`).bind(Date.now(), sid)
+  ]);
+  await touch(env, ses.item_id);
+  return json({ ok: true, item: await fullItem(env, ses.item_id) });
+}
+
+async function deleteEvidence(env, evId) {
+  const e = await env.DB.prepare(`SELECT * FROM evidence WHERE id=?`).bind(evId).first();
+  if (!e) return json({ ok: true });
+  await env.PHOTOS.delete(e.r2_key);
+  await env.DB.prepare(`DELETE FROM evidence WHERE id=?`).bind(evId).run();
+  await touch(env, e.item_id);
+  return json({ ok: true, item: await fullItem(env, e.item_id) });
 }
 
 async function api(request, env, ctx, url) {
@@ -721,6 +861,18 @@ async function api(request, env, ctx, url) {
     const okTok = !okSig && await checkToken(env, url.searchParams.get('t'));
     if (!okSig && !okTok) return err('Unauthorized', 401);
     const p = await env.DB.prepare(`SELECT r2_key FROM photos WHERE id=?`).bind(m[1]).first();
+    if (!p) return err('Not found', 404);
+    const obj = await env.PHOTOS.get(p.r2_key);
+    if (!obj) return err('Not found', 404);
+    return new Response(obj.body, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=31536000, immutable' } });
+  }
+  // Research screenshots: same rules, separate signed links.
+  m = path.match(/^\/api\/evidence\/([A-Za-z0-9-]+)$/);
+  if (m && method === 'GET') {
+    const okSig = url.searchParams.get('s') && await checkEvidenceSig(env, m[1], url.searchParams.get('e'), url.searchParams.get('s'));
+    const okTok = !okSig && await checkToken(env, url.searchParams.get('t'));
+    if (!okSig && !okTok) return err('Unauthorized', 401);
+    const p = await env.DB.prepare(`SELECT r2_key FROM evidence WHERE id=?`).bind(m[1]).first();
     if (!p) return err('Not found', 404);
     const obj = await env.PHOTOS.get(p.r2_key);
     if (!obj) return err('Not found', 404);
@@ -773,6 +925,18 @@ async function api(request, env, ctx, url) {
 
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/photos\/([A-Za-z0-9-]+)$/);
   if (m && method === 'PUT') return uploadPhoto(env, ctx, request, m[1], m[2], url, origin);
+
+  // ----- eBay Product Research evidence -----
+  m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/research$/);
+  if (m && method === 'POST') return createSession(env, m[1], await request.json().catch(() => ({})));
+  m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/evidence\/([A-Za-z0-9-]+)$/);
+  if (m && method === 'PUT') return uploadEvidence(env, request, m[1], m[2], url);
+  m = path.match(/^\/api\/research\/([A-Za-z0-9-]+)\/analyze$/);
+  if (m && method === 'POST') return analyzeSession(env, ctx, m[1], origin);
+  m = path.match(/^\/api\/research\/([A-Za-z0-9-]+)$/);
+  if (m && method === 'DELETE') return deleteSession(env, m[1]);
+  m = path.match(/^\/api\/evidence\/([A-Za-z0-9-]+)$/);
+  if (m && method === 'DELETE') return deleteEvidence(env, m[1]);
 
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)$/);
   if (m) {
