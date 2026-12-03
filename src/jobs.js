@@ -20,8 +20,8 @@ import {
   openai, outputJSON, costFromResponse, cleanValuation
 } from './ai.js';
 import { signedPhotoUrl } from './auth.js';
-import { buildComparison, MARKETS, marketKey, shortTitle, guessCategory, isShippable } from './markets.js';
-import { buildEvidenceRequest, evidenceUrls, applyEvidence, evidenceFailed, bestEvidence, evidenceOption } from './evidence.js';
+import { buildComparison, MARKETS, marketKey, shortTitle, guessCategory, isShippable, BLOCK_NOTES } from './markets.js';
+import { buildEvidenceRequest, evidenceUrls, applyEvidence, evidenceFailed, bestEvidence, evidenceOption, fulfillment } from './evidence.js';
 // Job kind 'evidence' (eBay screenshot analysis) stores its research-session id in the jobs
 // "platform" column, so the existing queue, de-duplication and budget code handle it unchanged.
 // It never changes the item's research state, preliminary estimate or online research.
@@ -165,7 +165,7 @@ export async function updateSummary(env, itemId) {
     }
   }
   const sum = {
-    v: 3,
+    v: 4,
     title: shortTitle((id && id.short_name) || (val && val.identified_as) || (id && id.title)) || null,
     model: id ? id.model_number || id.model || null : null,
     category: guessCategory(id),
@@ -191,7 +191,8 @@ export async function updateSummary(env, itemId) {
     source: ev ? 'ebay_evidence' : raw ? 'research' : 'preliminary',
     ev: ev ? {
       session: ev.id, level: ev.r.level, sales: ev.r.observed.exact_sales, low: ev.r.observed.low, high: ev.r.observed.high,
-      deleted: ev.deleted, cond_changed: ev.condChanged, cond_at: ev.r.owner_condition === undefined ? undefined : ev.r.owner_condition
+      deleted: ev.deleted, cond_changed: ev.condChanged, cond_at: ev.r.owner_condition === undefined ? undefined : ev.r.owner_condition,
+      ...fulfillment(ev.r)
     } : null,
     orig: ev ? {
       low: orig ? orig.range_low : id ? id.prelim_low : null, high: orig ? orig.range_high : id ? id.prelim_high : null,
@@ -248,7 +249,9 @@ function fillMain(val, best) {
 export async function effectiveValuation(env, item, s) {
   const raw = parseJSON(item.ai_val);
   const ev = await bestEvidence(env, item);
-  if (!ev) return { val: raw, ev: null };
+  // 2.2.2: stored comparisons are re-evaluated under the current shipping rules (stored data
+  // only, never an AI call), so items once blocked as "fragile" get their shipping options back.
+  if (!ev && !(raw && Array.isArray(raw.comparison) && raw.comparison.length)) return { val: raw, ev: null };
   s = s || await getSettings(env);
   let idInfo = parseJSON(item.ai_id);
   if (item.kind === 'bundle') {
@@ -256,17 +259,30 @@ export async function effectiveValuation(env, item, s) {
     const ids = members.map((m) => parseJSON(m.ai_id)).filter(Boolean);
     idInfo = { size_class: ids.some((x) => !isShippable(x)) ? 'bulky' : 'medium', fragile: false };
   }
-  const others = raw && Array.isArray(raw.comparison) ? raw.comparison.filter((o) => o.key !== 'ebay').map((o) => ({
-    platform: o.platform, viable: o.viable, list_price: o.list_price, range_low: o.range_low, range_high: o.range_high,
-    quick_sale: o.quick_sale, min_offer: o.min_offer, shipping_cost: o.shipping_cost, packaging_cost: o.packaging, demand: o.demand, why: o.why
-  })) : [];
+  const stored = raw && Array.isArray(raw.comparison) ? raw.comparison.filter((o) => !ev || o.key !== 'ebay').map((o) => {
+    // An option blocked only by our own shipping rule is re-checked; one the AI itself judged
+    // unsuitable stays unsuitable.
+    let why = String(o.why || ''), viable = o.viable;
+    for (const n of BLOCK_NOTES) if (why.includes(n)) { why = why.replace(n, '').trim(); viable = true; }
+    const econ = /\s*\(Shipping, about \$[\d.]+( estimated)?, would cost more than it sells for\.\)/;
+    if (econ.test(why)) { why = why.replace(econ, '').trim(); viable = true; } // re-judged below
+    return {
+      platform: o.platform, viable, list_price: o.list_price, range_low: o.range_low, range_high: o.range_high,
+      quick_sale: o.quick_sale, min_offer: o.min_offer, shipping_cost: o.shipping_cost, packaging_cost: o.packaging, demand: o.demand, why
+    };
+  }) : [];
+  if (!ev) {
+    const val = applyComparison({ ...raw, options: stored }, idInfo, s);
+    return { val, ev: null };
+  }
+  const others = stored;
   const merged = { ...(raw || {}), verdict: (raw && raw.verdict) || 'yellow', options: [evidenceOption(ev), ...others] };
   delete merged.comparison;
   const val = applyComparison(merged, idInfo, s);
   const o = ev.r.observed;
   const eb = val.comparison.find((x) => x.key === 'ebay');
   for (const x of val.comparison) {
-    if (x.key === 'ebay') x.evidence = { sales: o.exact_sales, level: ev.r.level, low: o.low, high: o.high };
+    if (x.key === 'ebay') x.evidence = { sales: o.exact_sales, level: ev.r.level, low: o.low, high: o.high, ...fulfillment(ev.r) };
     else x.unsupported = true; // AI estimate only, no sold evidence
   }
   if (eb && eb.viable) { val.recommended = 'ebay'; fillMain(val, eb); }

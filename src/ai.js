@@ -157,10 +157,10 @@ export const enabledMarkets = (s) => Object.keys(MKT_NAMES).filter((k) => s.mark
 const SELLING = (s) => `Owner context:
 - Location: ${s.city || ''} ${s.region || ''} ZIP ${s.zip} (USA).
 - Marketplaces the owner uses: ${enabledMarkets(s).join(', ')}. Only consider these.
-- Preference: ${s.marketPref === 'ebay' ? 'PREFER eBay for anything reasonably easy to ship: its national audience means items actually sell. Use local pickup for heavy, bulky, fragile or cheap items that are impractical to ship.' : s.marketPref === 'local' ? 'prefer local pickup when practical; ship only when clearly better.' : 'balanced: pick whatever is most likely to sell for a good net amount.'}
+- Preference: ${s.marketPref === 'ebay' ? 'PREFER eBay for anything reasonably easy to ship: its national audience means items actually sell. Use local pickup for heavy, bulky or cheap items that are impractical to ship; fragile items can still ship when packed carefully.' : s.marketPref === 'local' ? 'prefer local pickup when practical; ship only when clearly better.' : 'balanced: pick whatever is most likely to sell for a good net amount.'}
 - Minimum worthwhile net proceeds: $${s.minNet}. The owner is decluttering, not running a business: an item that actually sells beats a slightly higher theoretical profit that sits unsold for months.
 Marketplace rules:
-- Facebook Marketplace, Craigslist and OfferUp: LOCAL PICKUP ONLY (no shipping, $0 fees, shipping_paid_by "none"). Best for heavy, bulky, fragile or inexpensive items that are impractical to ship.
+- Facebook Marketplace, Craigslist and OfferUp: LOCAL PICKUP ONLY (no shipping, $0 fees, shipping_paid_by "none"). Best for heavy, bulky or inexpensive items that are impractical to ship.
 - eBay: national audience. Best for collectibles, specialized or discontinued electronics, replacement parts, branded merchandise and anything easy to ship with national demand. Usually buyer pays calculated shipping.
 - Vinted (US): clothing, shoes, hats, accessories and similar; 0% seller fee, buyer pays shipping via prepaid label. Mark not viable for other categories.
 - Mercari / Poshmark: only when genuinely suitable (Poshmark: fashion; buyer pays the label up to 5 lb).

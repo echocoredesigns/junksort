@@ -52,7 +52,8 @@ const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v))
 // Seller-paid ("free") shipping is used only if the owner turned it on in Settings.
 export function buildComparison(aiOptions, idInfo, s) {
   const enabled = s.markets || {};
-  const shippable = isShippable(idInfo);
+  const shipEstimate = estimateShipping(idInfo);
+  const shippable = true; // 2.2.2: no blanket ban; each shipping option is judged on its economics below
   const sellerPays = !!s.freeShipping;
   const out = [];
   const seen = new Set();
@@ -79,14 +80,30 @@ export function buildComparison(aiOptions, idInfo, s) {
     // viable for items that are impractical to ship.
     let viable = o.viable !== false && priced;
     let why = String(o.why || '').slice(0, 240);
-    if (viable && m.ships && !shippable) { viable = false; why = (why ? why + ' ' : '') + '(Too large, heavy or fragile to ship sensibly.)'; }
+    // 2.2.2 shipping practicality = economics, not a size/fragility/weight rule.
+    // Shipping cost used: the marketplace's own estimate, else a rough estimate from size/weight.
+    // Not practical when shipping would cost more than the item sells for, UNLESS exact sales
+    // show buyers actually paid shipping for it (verified shipped sales).
+    let shipNote = null;
+    const shipForTest = shipCost != null ? shipCost : shipEstimate;
+    if (viable && m.ships && expected != null && shipForTest != null) {
+      if (shipForTest > expected && !o.verified_shipped) {
+        viable = false;
+        why = (why ? why + ' ' : '') + `(Shipping, about ${usd(shipForTest)}${shipCost == null ? ' estimated' : ''}, would cost more than it sells for.)`;
+      } else if (shipForTest > expected * 0.5) {
+        shipNote = `Shipping (about ${usd(shipForTest)}${shipCost == null ? ', estimated' : ''}) is a large share of the price; local pickup may sell more easily.`;
+      }
+    }
+    if (viable && m.ships && o.verified_shipped) shipNote = (shipNote ? shipNote + ' ' : '') + 'Exact sales show buyers paid shipping for this item.';
+    const fragileNote = m.ships && idInfo && idInfo.fragile ? FRAGILE_NOTE : null;
     out.push({
       key, platform: m.name, local_only: m.local, viable,
       list_price: num(o.list_price), range_low: low, range_high: high, quick_sale: num(o.quick_sale), min_offer: num(o.min_offer),
       expected: expected != null ? round2(expected) : null, fees, shipping_cost: shipCost, shipping_known: m.local || shipCost != null,
       shipping_paid_by: paidBy, packaging, net, buyer_total: buyerTotal,
       demand: ['strong', 'moderate', 'weak'].includes(o.demand) ? o.demand : 'moderate',
-      why, fee_note: !m.local && shipCost == null && key === 'ebay' ? 'Fee on shipping not included (shipping unknown)' : null
+      why, fee_note: !m.local && shipCost == null && key === 'ebay' ? 'Fee on shipping not included (shipping unknown)' : null,
+      fragile_note: fragileNote, ship_note: shipNote, ship_estimate: shipCost == null && m.ships ? shipEstimate : null
     });
   }
   // Score viable options only: estimated net, adjusted for buyer reach/demand and the
@@ -114,13 +131,27 @@ export function buildComparison(aiOptions, idInfo, s) {
   return { options: viable.concat(unsuitable), recommended: viable.length ? viable[0].key : null, shippable };
 }
 
-export function isShippable(id) {
-  if (!id) return true;
-  if (id.size_class === 'bulky' || id.size_class === 'large') return false;
-  if (id.fragile && id.size_class !== 'small') return false;
-  if (id.est_weight_lb != null && id.est_weight_lb > 20) return false;
-  return true;
+// 2.2.2: the AI's size, fragility and weight guesses never disqualify shipping by themselves.
+// They only feed a ROUGH shipping-cost estimate (US ground, buyer-paid), used when the
+// marketplace option has no shipping cost of its own; the economics then decide.
+export function estimateShipping(id) {
+  if (!id) return null;
+  const w = num(id.est_weight_lb);
+  let c;
+  if (w != null) c = w <= 1 ? 6 : w <= 5 ? 12 : w <= 20 ? 25 : w <= 70 ? 25 + (w - 20) * 1.2 : 150; // > 70 lb: freight
+  else c = { small: 6, medium: 12, large: 25, bulky: 120 }[id.size_class] ?? null;
+  if (c != null && id.fragile) c += 3; // extra packing
+  return c == null ? null : round2(c);
 }
+// Used only to describe a lot made of several items (size of its largest member).
+export function isShippable(id) {
+  return !id || id.size_class !== 'bulky';
+}
+// Text older versions appended when they blocked a shipping marketplace by rule, so stored
+// comparisons can be re-evaluated under the current rules without any AI call.
+export const BLOCK_NOTES = ['(Too large, heavy or fragile to ship sensibly.)', '(Too large or heavy to ship sensibly.)'];
+const usd = (n) => '$' + (Math.round(n * 100) / 100).toFixed(2).replace(/\.00$/, '');
+const FRAGILE_NOTE = 'Fragile: pack it carefully (padding and a sturdy box).';
 
 // Short, recognizable inventory name.
 export function shortTitle(s) {
