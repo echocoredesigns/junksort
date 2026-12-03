@@ -21,7 +21,7 @@ import {
 } from './ai.js';
 import { signedPhotoUrl } from './auth.js';
 import { buildComparison, MARKETS, marketKey, shortTitle, guessCategory, isShippable } from './markets.js';
-import { buildEvidenceRequest, evidenceUrls, applyEvidence, evidenceFailed } from './evidence.js';
+import { buildEvidenceRequest, evidenceUrls, applyEvidence, evidenceFailed, bestEvidence, evidenceOption } from './evidence.js';
 // Job kind 'evidence' (eBay screenshot analysis) stores its research-session id in the jobs
 // "platform" column, so the existing queue, de-duplication and budget code handle it unchanged.
 // It never changes the item's research state, preliminary estimate or online research.
@@ -152,8 +152,10 @@ export function mainOption(val, chosen) {
 export async function updateSummary(env, itemId) {
   const it = await getItem(env, itemId);
   if (!it) return;
-  const id = parseJSON(it.ai_id), val = parseJSON(it.ai_val);
+  const id = parseJSON(it.ai_id), raw = parseJSON(it.ai_val);
+  const { val, ev } = await effectiveValuation(env, it);
   const opt = mainOption(val, it.chosen_platform);
+  const orig = mainOption(raw, it.chosen_platform);
   let ph = await env.DB.prepare(`SELECT id, COUNT(*) OVER () AS n FROM photos WHERE item_id=? ORDER BY pos, created_at LIMIT 1`).bind(itemId).first();
   let members = null;
   if (it.kind === 'bundle') {
@@ -163,7 +165,7 @@ export async function updateSummary(env, itemId) {
     }
   }
   const sum = {
-    v: 2,
+    v: 3,
     title: shortTitle((id && id.short_name) || (val && val.identified_as) || (id && id.title)) || null,
     model: id ? id.model_number || id.model || null : null,
     category: guessCategory(id),
@@ -184,7 +186,17 @@ export async function updateSummary(env, itemId) {
     retail_high: id && id.retail_high != null ? id.retail_high : (id && id.retail_low != null ? id.retail_low : null),
     unexported: 0,
     photo: ph ? ph.id : null,
-    photos: ph ? ph.n : 0
+    photos: ph ? ph.n : 0,
+    // 2.2.1: where the value comes from, the eBay sold evidence behind it, and the AI estimate it replaced.
+    source: ev ? 'ebay_evidence' : raw ? 'research' : 'preliminary',
+    ev: ev ? {
+      session: ev.id, level: ev.r.level, sales: ev.r.observed.exact_sales, low: ev.r.observed.low, high: ev.r.observed.high,
+      deleted: ev.deleted, cond_changed: ev.condChanged, cond_at: ev.r.owner_condition === undefined ? undefined : ev.r.owner_condition
+    } : null,
+    orig: ev ? {
+      low: orig ? orig.range_low : id ? id.prelim_low : null, high: orig ? orig.range_high : id ? id.prelim_high : null,
+      platform: (orig && orig.platform) || (id && id.suggested_platform) || null, net: orig ? orig.net ?? null : null
+    } : null
   };
   {
     const ids = [itemId].concat(members ? members.map((m) => m.id) : []);
@@ -218,6 +230,54 @@ async function applyIdentify(env, job, item, data, s) {
   return 'ok';
 }
 
+function fillMain(val, best) {
+  Object.assign(val, {
+    recommended_platform: best.platform, range_low: best.range_low, range_high: best.range_high,
+    list_price: best.list_price, quick_sale: best.quick_sale, min_offer: best.min_offer, max_price: best.range_high,
+    est_net: best.net, est_fees: best.fees, est_shipping: best.shipping_cost, ship_recommended: MARKETS[best.key].ships
+  });
+}
+
+// ---------- effective valuation (2.2.1) ----------
+// The value the app shows and uses everywhere. When the owner's eBay Product Research
+// screenshots contain at least one exact sale, an evidence-based eBay option replaces the AI's
+// eBay estimate; other marketplaces keep their AI estimates but are marked unsupported, and a
+// viable evidence-backed eBay option is recommended over them (an unsupported estimate never
+// outranks real sales). Computed from stored data only: never calls the AI. The stored AI
+// results (ai_id, ai_val) are never modified, so deleting the evidence restores the old value.
+export async function effectiveValuation(env, item, s) {
+  const raw = parseJSON(item.ai_val);
+  const ev = await bestEvidence(env, item);
+  if (!ev) return { val: raw, ev: null };
+  s = s || await getSettings(env);
+  let idInfo = parseJSON(item.ai_id);
+  if (item.kind === 'bundle') {
+    const members = await bundleMembers(env, item.id);
+    const ids = members.map((m) => parseJSON(m.ai_id)).filter(Boolean);
+    idInfo = { size_class: ids.some((x) => !isShippable(x)) ? 'bulky' : 'medium', fragile: false };
+  }
+  const others = raw && Array.isArray(raw.comparison) ? raw.comparison.filter((o) => o.key !== 'ebay').map((o) => ({
+    platform: o.platform, viable: o.viable, list_price: o.list_price, range_low: o.range_low, range_high: o.range_high,
+    quick_sale: o.quick_sale, min_offer: o.min_offer, shipping_cost: o.shipping_cost, packaging_cost: o.packaging, demand: o.demand, why: o.why
+  })) : [];
+  const merged = { ...(raw || {}), verdict: (raw && raw.verdict) || 'yellow', options: [evidenceOption(ev), ...others] };
+  delete merged.comparison;
+  const val = applyComparison(merged, idInfo, s);
+  const o = ev.r.observed;
+  const eb = val.comparison.find((x) => x.key === 'ebay');
+  for (const x of val.comparison) {
+    if (x.key === 'ebay') x.evidence = { sales: o.exact_sales, level: ev.r.level, low: o.low, high: o.high };
+    else x.unsupported = true; // AI estimate only, no sold evidence
+  }
+  if (eb && eb.viable) { val.recommended = 'ebay'; fillMain(val, eb); }
+  const main = val.comparison.find((x) => x.key === val.recommended);
+  if (main && main.net != null) val.verdict = main.net >= s.minNet ? 'green' : main.net > 0 ? 'yellow' : 'red';
+  if (val.verdict === 'green' && ['needs_id', 'not_worth'].includes(val.sell_mode)) val.sell_mode = 'individual';
+  val.explanation = `Based on ${o.exact_sales} exact eBay sale${o.exact_sales === 1 ? '' : 's'} from your Product Research screenshots${ev.r.level === 'limited' ? ' (limited evidence: one sale is not an established market value)' : ''}.`;
+  val.source = 'ebay_evidence';
+  return { val, ev };
+}
+
 // Calculates fees/net for each marketplace and picks the recommendation (see markets.js),
 // then fills the classic single-recommendation fields so older screens still work.
 export function applyComparison(val, idInfo, s) {
@@ -228,11 +288,7 @@ export function applyComparison(val, idInfo, s) {
   delete val.options;
   const best = cmp.recommended ? cmp.options.find((o) => o.key === cmp.recommended) : null;
   if (best) {
-    Object.assign(val, {
-      recommended_platform: best.platform, range_low: best.range_low, range_high: best.range_high,
-      list_price: best.list_price, quick_sale: best.quick_sale, min_offer: best.min_offer, max_price: best.range_high,
-      est_net: best.net, est_fees: best.fees, est_shipping: best.shipping_cost, ship_recommended: MARKETS[best.key].ships
-    });
+    fillMain(val, best);
     if (val.verdict !== 'blue') {
       if (val.sell_mode === 'bundle' && best.net < s.minNet) val.verdict = 'yellow';
       else if (best.net >= s.minNet && val.verdict !== 'green') val.verdict = 'green';
@@ -356,7 +412,7 @@ async function submitQueued(env, origin, s, budget) {
         req = buildEvidenceRequest(env, item, ses, urls);
       }
       else {
-        const val = parseJSON(item.ai_val), id = parseJSON(item.ai_id);
+        const val = (await effectiveValuation(env, item, s)).val, id = parseJSON(item.ai_id);
         const key = job.platform || item.chosen_platform || (val && (val.recommended || marketKey(val.recommended_platform))) || marketKey(id && id.suggested_platform) || 'ebay';
         const opt = val && (val.comparison || []).find((o) => o.key === key);
         const existing = allListings(item)[key];

@@ -225,6 +225,7 @@ export async function applyEvidence(env, job, item, data) {
   // analyzed_shots was recorded when the request was sent (screenshots added later are not in it).
   const result = summarize(data, ses.analyzed_shots);
   result.analyzed_at = new Date().toISOString();
+  result.owner_condition = item.condition || null; // the recommendation was made for this condition
   result.model = job.model || null;
   await env.DB.prepare(`UPDATE research_sessions SET state='done', error=NULL, result=?, result_at=?, updated_at=? WHERE id=?`)
     .bind(JSON.stringify(result), Date.now(), Date.now(), ses.id).run();
@@ -237,3 +238,61 @@ export async function evidenceFailed(env, job, msg) {
   await env.DB.prepare(`UPDATE research_sessions SET state='failed', error=?, updated_at=? WHERE id=?`).bind(String(msg).slice(0, 200), Date.now(), job.platform).run();
   await env.DB.prepare(`UPDATE items SET updated_at=? WHERE id=?`).bind(Date.now(), job.item_id).run();
 }
+
+// ---------- effective valuation (2.2.1) ----------
+// Picks ONE research session to drive the item's value (sessions are never combined, so the
+// same sale seen in two searches is never counted twice). Deterministic order:
+//   1. sessions whose analyzed screenshots are all still present (not needing revalidation)
+//   2. stronger evidence: 2+ exact sales before 1 exact sale
+//   3. more exact sales
+//   4. more recent analysis
+// Sessions with no exact sale never drive the value.
+export async function bestEvidence(env, item) {
+  const { results } = await env.DB.prepare(
+    `SELECT id, keywords, result, result_at, analyzed_shots FROM research_sessions WHERE item_id=? AND result IS NOT NULL`
+  ).bind(item.id).all();
+  if (!results.length) return null;
+  const { results: shots } = await env.DB.prepare(`SELECT session_id, created_at FROM evidence WHERE item_id=?`).bind(item.id).all();
+  const cands = [];
+  let newerEmpty = null;
+  for (const s of results) {
+    let r; try { r = JSON.parse(s.result); } catch { continue; }
+    if (!r || !r.observed) continue;
+    if (!(r.observed.exact_sales >= 1)) { if (!newerEmpty || s.result_at > newerEmpty.result_at) newerEmpty = { id: s.id, keywords: s.keywords, result_at: s.result_at }; continue; }
+    const stillThere = shots.filter((e) => e.session_id === s.id && e.created_at <= s.result_at).length;
+    const deleted = stillThere < (s.analyzed_shots || 0);
+    const condChanged = Object.prototype.hasOwnProperty.call(r, 'owner_condition') && (r.owner_condition || null) !== (item.condition || null);
+    cands.push({ id: s.id, keywords: s.keywords, result_at: s.result_at, r, deleted, condChanged });
+  }
+  if (!cands.length) return null;
+  const tier = (c) => (c.r.level === 'multiple' ? 2 : 1);
+  cands.sort((a, b) => (a.deleted - b.deleted) || (tier(b) - tier(a)) || (b.r.observed.exact_sales - a.r.observed.exact_sales) || (b.result_at - a.result_at));
+  const best = cands[0];
+  best.others = cands.length - 1;
+  best.newer_without_sales = newerEmpty && newerEmpty.result_at > best.result_at ? newerEmpty : null;
+  return best;
+}
+
+// The eBay marketplace option implied by the evidence, in the same shape the AI research
+// produces, so the existing fee/net/viability code handles it. Selling range = the
+// condition-adjusted recommendation (quick sale .. list price), so the expected sale price
+// (its middle) always lies between quick sale and list price. Observed sales are kept apart.
+export function evidenceOption(ev) {
+  const o = ev.r.observed, rec = ev.r.recommendation;
+  let lo, hi, list, quick;
+  if (rec && (rec.quick_sale != null || rec.list_price != null)) {
+    quick = rec.quick_sale != null ? rec.quick_sale : rec.list_price;
+    list = rec.list_price != null ? rec.list_price : rec.quick_sale;
+    lo = Math.min(quick, list); hi = Math.max(quick, list);
+  } else {
+    lo = hi = list = o.median; quick = null; // no recommendation: the observed median only
+  }
+  const ship = o.shipping_low != null ? (o.shipping_low + (o.shipping_high != null ? o.shipping_high : o.shipping_low)) / 2 : null;
+  const n = o.exact_sales;
+  return {
+    platform: 'eBay', viable: true, list_price: list, range_low: lo, range_high: hi, quick_sale: quick, min_offer: null,
+    shipping_cost: ship, packaging_cost: null, demand: ev.r.level === 'multiple' ? 'strong' : 'moderate',
+    why: `Based on ${n} exact eBay sale${n === 1 ? '' : 's'} (sold ${fmt(o.low)}${o.high !== o.low ? '–' + fmt(o.high) : ''}, item price)${n === 1 ? ': limited evidence' : ''}.`
+  };
+}
+const fmt = (n) => '$' + Number(n).toFixed(2).replace(/\.00$/, '');

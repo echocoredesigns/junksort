@@ -2,7 +2,7 @@
 import { ensureSchema, getSettings, saveSettings, getMeta, setMeta, parseJSON, SCHEMA_VERSION } from './db.js';
 import { login, checkToken, checkPhotoSig, checkEvidenceSig } from './auth.js';
 import { sessionsFor, evidenceCleanup } from './evidence.js';
-import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState, bundleMembers, allListings, mainOption, cancelResale } from './jobs.js';
+import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState, bundleMembers, allListings, mainOption, cancelResale, effectiveValuation } from './jobs.js';
 import { MARKETS, marketKey } from './markets.js';
 
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
@@ -49,6 +49,7 @@ function listEntry(it) {
     location: it.location, is_test: !!it.is_test, condition: it.condition, ask_price: it.ask_price,
     has_function: s.has_function !== false, retail_low: s.retail_low ?? null, retail_high: s.retail_high ?? null,
     original_price: it.original_price ?? null, unexported: s.unexported || 0,
+    source: s.source || null, ev: s.ev || null, orig: s.orig || null,
     donated_on: it.donated_on || null, charity: it.charity || null, export_folder: it.export_folder || null
   };
 }
@@ -58,7 +59,8 @@ async function fullItem(env, itemId) {
   if (!it) return null;
   const { results: own } = await env.DB.prepare(`SELECT id, pos, bytes, created_at, exported_at FROM photos WHERE item_id=? ORDER BY pos, created_at`).bind(itemId).all();
   const { results: jobs } = await env.DB.prepare(`SELECT kind, state, cost, error, created_at, updated_at, model, platform FROM jobs WHERE item_id=? ORDER BY created_at DESC LIMIT 20`).bind(itemId).all();
-  const val = parseJSON(it.ai_val);
+  const { val } = await effectiveValuation(env, it); // what the app shows and uses
+  const rawVal = parseJSON(it.ai_val);                // the AI's own online research, unchanged
   const listings = allListings(it);
   for (const k of Object.keys(listings)) listings[k].stale = listings[k].rev != null && listings[k].rev < it.edit_rev;
   let photos = own.map((p) => ({ ...p, own: true }));
@@ -96,7 +98,7 @@ async function fullItem(env, itemId) {
   return {
     ...me,
     ai_id: parseJSON(it.ai_id), ai_id_at: it.ai_id_at,
-    ai_val: val, ai_val_at: it.ai_val_at,
+    ai_val: val, ai_val_research: rawVal, ai_val_at: it.ai_val_at,
     main_option: mainOption(val, it.chosen_platform),
     listings, listing: null,
     user_title: it.user_title, user_notes: it.user_notes, works: it.works,
@@ -122,9 +124,14 @@ async function state(env, since) {
     out.deleted = del.map((d) => d.id);
     return out;
   }
+  if ((await getMeta(env, 'summary_v')) !== '3') {
+    // 2.2.1: rebuild every item's summary once with the evidence-based value (no AI calls).
+    await setMeta(env, 'needs_summary_refresh', '1');
+    await setMeta(env, 'summary_v', '3');
+  }
   if (await getMeta(env, 'needs_summary_refresh')) {
     // One-time after upgrading: rebuild short names/summaries (no AI involved).
-    const { results: old } = await env.DB.prepare(`SELECT id FROM items WHERE summary IS NULL OR summary NOT LIKE '%"v":2%' LIMIT 80`).all();
+    const { results: old } = await env.DB.prepare(`SELECT id FROM items WHERE summary IS NULL OR summary NOT LIKE '%"v":3%' LIMIT 80`).all();
     for (const r of old) await updateSummary(env, r.id);
     if (old.length < 80) await setMeta(env, 'needs_summary_refresh', '');
   }
@@ -367,7 +374,7 @@ async function patchItem(env, ctx, itemId, body, origin) {
     stmts.push(env.DB.prepare(`UPDATE items SET status='new', sold_at=NULL, archived_at=NULL, decided_at=NULL, done_at=NULL, updated_at=? WHERE bundle_id=?`).bind(now, itemId));
   }
   await env.DB.batch(stmts);
-  if ('chosen_platform' in body) await updateSummary(env, itemId);
+  if ('chosen_platform' in body || 'condition' in body) await updateSummary(env, itemId);
   // Keep / Donate / Trash: stop queued resale research and listing writing (identification still runs).
   if (status !== it.status && ['keep', 'trash'].includes(status)) await cancelResale(env, itemId);
   if (status !== it.status && status === 'new' && ['ready'].includes(it.status)) {
@@ -700,7 +707,7 @@ async function importBackup(env, body) {
   }
   if (body.settings && typeof body.settings === 'object') await saveSettings(env, body.settings);
   // Research sessions (eBay evidence) from a 2.2+ backup; screenshots are uploaded separately.
-  let sessions = 0;
+  let sessions = 0; const touchedItems = new Set();
   for (const r of (Array.isArray(body.research_sessions) ? body.research_sessions.slice(0, 500) : [])) {
     if (!r || !/^[A-Za-z0-9-]{8,64}$/.test(r.id || '') || !/^[A-Za-z0-9-]{8,64}$/.test(r.item_id || '')) continue;
     const res = typeof r.result === 'object' && r.result ? JSON.stringify(r.result) : (r.result || null);
@@ -711,8 +718,9 @@ async function importBackup(env, body) {
          AND COALESCE((SELECT updated_at FROM research_sessions WHERE id=?), 0) <= ?`
     ).bind(r.id, r.item_id, String(r.keywords || '').slice(0, 300), r.url || null, r.created_at || Date.now(), r.updated_at || Date.now(),
       st, r.error || null, res, r.result_at || null, r.analyzed_shots || 0, r.item_id, r.id, r.updated_at || Date.now()).run();
-    if (q.meta && q.meta.changes) sessions++;
+    if (q.meta && q.meta.changes) { sessions++; touchedItems.add(r.item_id); }
   }
+  for (const id of touchedItems) await updateSummary(env, id);
   return json({ ok: true, added, updated, skipped, sessions });
 }
 
@@ -784,7 +792,10 @@ async function uploadEvidence(env, request, itemId, evId, url) {
   const posParam = url.searchParams.get('pos');
   const maxPos = await env.DB.prepare(`SELECT COALESCE(MAX(pos),-1) AS p FROM evidence WHERE session_id=?`).bind(sid).first();
   const pos = posParam != null ? parseInt(posParam, 10) || 0 : maxPos.p + 1;
-  const now = Date.now();
+  // A restore keeps the screenshot's original time, so a restored search is not mistaken
+  // for one whose analyzed screenshots were deleted or replaced.
+  const orig = parseInt(url.searchParams.get('created') || '0', 10);
+  const now = restore && orig > 0 && orig <= Date.now() ? orig : Date.now();
   // Attach only if the item and session still exist right now (delete/reset may have run meanwhile).
   const ins = await env.DB.prepare(
     `INSERT OR IGNORE INTO evidence (id, item_id, session_id, pos, r2_key, bytes, created_at)
@@ -796,8 +807,9 @@ async function uploadEvidence(env, request, itemId, evId, url) {
       return err('This research session or item no longer exists.', 404);
     }
   }
-  await env.DB.prepare(`UPDATE research_sessions SET updated_at=?, state=CASE WHEN state='open' THEN 'shots' ELSE state END WHERE id=?`).bind(now, sid).run();
-  await touch(env, itemId);
+  await env.DB.prepare(`UPDATE research_sessions SET updated_at=?, state=CASE WHEN state='open' THEN 'shots' ELSE state END WHERE id=?`).bind(Date.now(), sid).run();
+  if (restore) await updateSummary(env, itemId); // the restored value is complete again
+  else await touch(env, itemId);
   return json({ ok: true });
 }
 
@@ -830,7 +842,7 @@ async function deleteSession(env, sid) {
     env.DB.prepare(`DELETE FROM research_sessions WHERE id=?`).bind(sid),
     env.DB.prepare(`UPDATE jobs SET state='canceled', updated_at=? WHERE kind='evidence' AND platform=? AND state IN ('queued','blocked')`).bind(Date.now(), sid)
   ]);
-  await touch(env, ses.item_id);
+  await updateSummary(env, ses.item_id); // the value may have depended on this search
   return json({ ok: true, item: await fullItem(env, ses.item_id) });
 }
 
@@ -839,7 +851,7 @@ async function deleteEvidence(env, evId) {
   if (!e) return json({ ok: true });
   await env.PHOTOS.delete(e.r2_key);
   await env.DB.prepare(`DELETE FROM evidence WHERE id=?`).bind(evId).run();
-  await touch(env, e.item_id);
+  await updateSummary(env, e.item_id); // flags a value whose screenshots changed as needing revalidation
   return json({ ok: true, item: await fullItem(env, e.item_id) });
 }
 
@@ -890,8 +902,15 @@ async function api(request, env, ctx, url) {
     return json(await state(env, since > 0 ? since : 0));
   }
   if (path === '/api/settings' && method === 'PUT') {
+    const before = await getSettings(env);
     const s = await saveSettings(env, await request.json().catch(() => ({})));
     await refreshBudget(env, s);
+    // Evidence-based values (net, verdict, marketplace) are recalculated with the new settings,
+    // from stored data (no AI calls).
+    if (['minNet', 'marketPref', 'freeShipping'].some((k) => before[k] !== s[k]) || JSON.stringify(before.markets) !== JSON.stringify(s.markets)) {
+      const { results: evItems } = await env.DB.prepare(`SELECT DISTINCT item_id FROM research_sessions WHERE result IS NOT NULL LIMIT 300`).all();
+      for (const r of evItems) await updateSummary(env, r.item_id);
+    }
     ctx.waitUntil(processJobs(env, origin, { maxMs: 10000 }).catch(() => {})); // budget may have been raised
     return json({ ok: true, settings: s });
   }
