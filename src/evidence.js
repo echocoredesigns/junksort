@@ -289,10 +289,23 @@ export function evidenceOption(ev) {
   }
   const ship = o.shipping_low != null ? (o.shipping_low + (o.shipping_high != null ? o.shipping_high : o.shipping_low)) / 2 : null;
   const n = o.exact_sales;
+  const ful = fulfillment(ev.r);
   return {
     platform: 'eBay', viable: true, list_price: list, range_low: lo, range_high: hi, quick_sale: quick, min_offer: null,
-    shipping_cost: ship, packaging_cost: null, demand: ev.r.level === 'multiple' ? 'strong' : 'moderate',
+    shipping_cost: ship, packaging_cost: null, demand: ev.r.level === 'multiple' ? 'strong' : 'moderate', verified_shipped: ful.shipped > 0,
     why: `Based on ${n} exact eBay sale${n === 1 ? '' : 's'} (sold ${fmt(o.low)}${o.high !== o.low ? '–' + fmt(o.high) : ''}, item price)${n === 1 ? ': limited evidence' : ''}.`
   };
 }
 const fmt = (n) => '$' + Number(n).toFixed(2).replace(/\.00$/, '');
+
+// A sale counts as VERIFIED SHIPPED only when its row shows a shipping charge (including $0 /
+// free shipping). A row without shipping information may have been local pickup: unknown.
+export function fulfillment(r) {
+  const rows = (r && r.exact) || [];
+  let shipped = 0, unknown = 0;
+  for (const x of rows) {
+    const k = x.total_sold && x.total_sold > 0 ? x.total_sold : 1;
+    if (x.shipping != null) shipped += k; else unknown += k;
+  }
+  return { shipped, unknown };
+}

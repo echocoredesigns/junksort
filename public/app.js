@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.2.1';
+const APP_VERSION = '2.2.2';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -883,7 +883,10 @@ function comparisonCard(it) {
         ${o.key === it.chosen_platform && o.key !== val.recommended ? '<span class="badge v-blue">Your choice</span>' : ''}
         ${!o.viable ? '<span class="badge">Not a good fit</span>' : ''}
         ${o.evidence ? `<span class="badge v-blue">📈 ${o.evidence.sales} eBay sale${o.evidence.sales === 1 ? '' : 's'}</span>` : ''}
-        ${o.unsupported ? '<span class="badge">AI estimate, no sold evidence</span>' : ''}</div>
+        ${o.unsupported ? '<span class="badge">AI estimate, no sold evidence</span>' : ''}
+        ${o.fragile_note && o.viable ? `<div class="muted small">📦 ${esc(o.fragile_note)}</div>` : ''}
+        ${o.ship_note && o.viable ? `<div class="muted small">🚚 ${esc(o.ship_note)}</div>` : ''}
+        ${o.evidence && o.evidence.unknown ? `<div class="muted small">${o.evidence.unknown} of the sales show no shipping: possibly local pickup (fulfillment unknown).</div>` : ''}</div>
       <div class="cmpgrid">
         <span>Suggested ask</span><b>${money(o.list_price)}</b>
         <span>Sells for</span><b>${range(o.range_low, o.range_high)}</b>
@@ -1016,6 +1019,7 @@ function evCaveats(it) {
   if (e.deleted) c.push('A screenshot behind this value was deleted. Tap <b>Analyze again</b> in eBay sold research to revalidate it.');
   if (e.cond_changed) c.push(`The suggested prices were worked out when condition was “${esc(e.cond_at || 'not specified')}”; you changed it to “${esc(it.condition || 'not specified')}”. Tap <b>Analyze again</b> for current suggestions.`);
   if (e.level === 'limited') c.push('Only one exact sale: limited evidence, not an established market value.');
+  if (it.ai_id && it.ai_id.fragile) c.push('Fragile: pack it carefully (padding and a sturdy box).');
   c.push('Sold items may have been in better or worse condition than yours.');
   return c;
 }
@@ -1025,7 +1029,8 @@ function evidenceValueBox(it, mo) {
   const where = it.platform || (mo && mo.platform);
   return `<div class="summary">${verdictBadge(it.verdict, true)}
     <div class="banner ${stale || e.level === 'limited' ? 'warn' : 'info'}" style="margin:4px 0">📈 <b>${e.level === 'limited' ? 'eBay sold evidence: 1 exact sale' : `eBay sold evidence: ${e.sales} exact sales`}</b><br>
-      Sold for <b>${e.low === e.high ? money2c(e.low) : `${money2c(e.low)}–${money2c(e.high)}`}</b> <span class="muted">(item price; shipping separate)</span></div>
+      Sold for <b>${e.low === e.high ? money2c(e.low) : `${money2c(e.low)}–${money2c(e.high)}`}</b> <span class="muted">(item price; shipping separate)</span>
+      ${e.shipped != null ? `<br><span class="small">${e.shipped ? `${e.shipped} shipped (buyer paid shipping)` : ''}${e.shipped && e.unknown ? ' · ' : ''}${e.unknown ? `${e.unknown} with unknown delivery (maybe local pickup)` : ''}</span>` : ''}</div>
     ${mo ? `<div class="sumline">Suggested${stale ? ' <span class="muted">(may be out of date)</span>' : ''}: list <b>${money(mo.list_price)}</b>${mo.quick_sale != null ? ` · quick sale <b>${money(mo.quick_sale)}</b>` : ''}${mo.expected != null ? ` · expect ~<b>${money(mo.expected)}</b>` : ''}${where ? ` · ${esc(where)}` : ''}</div>
     ${mo.net != null ? `<div class="small">≈ <b>${money(mo.net)}</b> to you <span class="muted">(estimate at the expected price, after fees)</span></div>` : ''}` : ''}
     ${evCaveats(it).map((t) => `<div class="muted small">⚠️ ${t}</div>`).join('')}

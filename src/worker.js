@@ -124,14 +124,14 @@ async function state(env, since) {
     out.deleted = del.map((d) => d.id);
     return out;
   }
-  if ((await getMeta(env, 'summary_v')) !== '3') {
-    // 2.2.1: rebuild every item's summary once with the evidence-based value (no AI calls).
+  if ((await getMeta(env, 'summary_v')) !== '4') {
+    // 2.2.1/2.2.2: rebuild every item's summary once with the current valuation rules (no AI calls).
     await setMeta(env, 'needs_summary_refresh', '1');
-    await setMeta(env, 'summary_v', '3');
+    await setMeta(env, 'summary_v', '4');
   }
   if (await getMeta(env, 'needs_summary_refresh')) {
     // One-time after upgrading: rebuild short names/summaries (no AI involved).
-    const { results: old } = await env.DB.prepare(`SELECT id FROM items WHERE summary IS NULL OR summary NOT LIKE '%"v":3%' LIMIT 80`).all();
+    const { results: old } = await env.DB.prepare(`SELECT id FROM items WHERE summary IS NULL OR summary NOT LIKE '%"v":4%' LIMIT 80`).all();
     for (const r of old) await updateSummary(env, r.id);
     if (old.length < 80) await setMeta(env, 'needs_summary_refresh', '');
   }
