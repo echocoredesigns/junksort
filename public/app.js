@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.2.1';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -570,7 +570,7 @@ function rowHTML(it) {
   const attrs = selectMode ? `href="#" data-act="toggleselect" data-id="${it.id}"` : `href="#/item/${it.id}"`;
   return `<a class="li${selectMode && selected.has(it.id) ? ' picked' : ''}" ${attrs}>${sel}${img}<div class="t"><b><span class="num">${pad(it.num)}</span> ${esc(it.title)}</b>
     <div class="muted small">${line} ${it.is_test ? '<span class="badge test">TEST</span>' : ''} ${isOverdue(it) ? '<span class="badge v-yellow">⏰ price drop due</span>' : ''}${it.done ? ' ✅ done' : ''}</div></div>
-    <div class="p">${it.status === 'sold' ? money(it.sold_price) : (it.low != null || it.high != null ? range(it.low, it.high) : '')}<div>${it.verdict && VERDICT[it.verdict] ? VERDICT[it.verdict].icon : ''}</div></div></a>`;
+    <div class="p">${it.status === 'sold' ? money(it.sold_price) : (it.low != null || it.high != null ? range(it.low, it.high) : '')}${it.status !== 'sold' && it.ev ? `<div class="small" title="Value from eBay sold evidence">📈 ${it.ev.sales} sold${it.ev.deleted || it.ev.cond_changed ? ' ⚠️' : ''}</div>` : ''}<div>${it.verdict && VERDICT[it.verdict] ? VERDICT[it.verdict].icon : ''}</div></div></a>`;
 }
 
 function pendingRows() {
@@ -756,7 +756,8 @@ async function renderItem(id) {
     ${needs.length && it.needs_info ? `<div class="needs"><b>📸 The AI needs more photos:</b><ul>${needs.map((n) => `<li><b>${esc(n.what)}</b></li>`).join('')}</ul>
       <button class="primary full" data-act="addphoto" data-id="${it.id}">📷 Take these photos</button></div>` : ''}
 
-    ${(it.low != null || it.high != null || it.verdict) ? `<div class="summary">${verdictBadge(it.verdict, true)}
+    ${it.source === 'ebay_evidence' ? evidenceValueBox(it, mo) : ''}
+    ${it.source !== 'ebay_evidence' && (it.low != null || it.high != null || it.verdict) ? `<div class="summary">${verdictBadge(it.verdict, true)}
       ${it.low != null || it.high != null ? `<div class="sumline"><b>${range(it.low, it.high)}</b>${where ? ` · ${it.chosen_platform ? '' : 'best: '}${esc(where)}` : ''}</div>` : ''}
       ${net != null ? `<div class="small">≈ <b>${money(net)}</b> to you <span class="muted">(estimate, at the expected sale price${mo && mo.expected != null ? ` ~${money(mo.expected)}` : ''})</span></div>` : ''}
       ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
@@ -774,7 +775,7 @@ async function renderItem(id) {
 
     ${!decidedOther && !it.bundle_id ? `<details data-k="prices">
       <summary>Prices &amp; marketplaces</summary>
-      ${(it.low != null || it.high != null) ? `<div class="muted small">${val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)'}</div>
+      ${(it.low != null || it.high != null) ? `<div class="muted small">${it.source === 'ebay_evidence' ? 'Based on your eBay sold evidence (other marketplaces: AI estimates)' : val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)'}</div>
       <div class="prices">
         <div><small>Estimated value</small><b>${range(it.low, it.high)}</b></div>
         <div><small>${it.chosen_platform ? 'Your marketplace' : 'Best marketplace'}</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div>
@@ -880,7 +881,9 @@ function comparisonCard(it) {
       <div class="cmphead"><b>${esc(o.platform)}</b>
         ${o.key === val.recommended ? '<span class="badge v-green">Recommended</span>' : ''}
         ${o.key === it.chosen_platform && o.key !== val.recommended ? '<span class="badge v-blue">Your choice</span>' : ''}
-        ${!o.viable ? '<span class="badge">Not a good fit</span>' : ''}</div>
+        ${!o.viable ? '<span class="badge">Not a good fit</span>' : ''}
+        ${o.evidence ? `<span class="badge v-blue">📈 ${o.evidence.sales} eBay sale${o.evidence.sales === 1 ? '' : 's'}</span>` : ''}
+        ${o.unsupported ? '<span class="badge">AI estimate, no sold evidence</span>' : ''}</div>
       <div class="cmpgrid">
         <span>Suggested ask</span><b>${money(o.list_price)}</b>
         <span>Sells for</span><b>${range(o.range_low, o.range_high)}</b>
@@ -1007,7 +1010,29 @@ function ebayCount(it) {
   if (!r) return '';
   return r.result.level === 'none' ? ' · no exact sale' : ` · ${r.result.observed.exact_sales} sale${r.result.observed.exact_sales === 1 ? '' : 's'}`;
 }
+function evCaveats(it) {
+  const e = it.ev, c = [];
+  if (!e) return c;
+  if (e.deleted) c.push('A screenshot behind this value was deleted. Tap <b>Analyze again</b> in eBay sold research to revalidate it.');
+  if (e.cond_changed) c.push(`The suggested prices were worked out when condition was “${esc(e.cond_at || 'not specified')}”; you changed it to “${esc(it.condition || 'not specified')}”. Tap <b>Analyze again</b> for current suggestions.`);
+  if (e.level === 'limited') c.push('Only one exact sale: limited evidence, not an established market value.');
+  c.push('Sold items may have been in better or worse condition than yours.');
+  return c;
+}
+function evidenceValueBox(it, mo) {
+  const e = it.ev, o = it.orig || {};
+  const stale = e.deleted || e.cond_changed;
+  const where = it.platform || (mo && mo.platform);
+  return `<div class="summary">${verdictBadge(it.verdict, true)}
+    <div class="banner ${stale || e.level === 'limited' ? 'warn' : 'info'}" style="margin:4px 0">📈 <b>${e.level === 'limited' ? 'eBay sold evidence: 1 exact sale' : `eBay sold evidence: ${e.sales} exact sales`}</b><br>
+      Sold for <b>${e.low === e.high ? money2c(e.low) : `${money2c(e.low)}–${money2c(e.high)}`}</b> <span class="muted">(item price; shipping separate)</span></div>
+    ${mo ? `<div class="sumline">Suggested${stale ? ' <span class="muted">(may be out of date)</span>' : ''}: list <b>${money(mo.list_price)}</b>${mo.quick_sale != null ? ` · quick sale <b>${money(mo.quick_sale)}</b>` : ''}${mo.expected != null ? ` · expect ~<b>${money(mo.expected)}</b>` : ''}${where ? ` · ${esc(where)}` : ''}</div>
+    ${mo.net != null ? `<div class="small">≈ <b>${money(mo.net)}</b> to you <span class="muted">(estimate at the expected price, after fees)</span></div>` : ''}` : ''}
+    ${evCaveats(it).map((t) => `<div class="muted small">⚠️ ${t}</div>`).join('')}
+    ${o.low != null || o.high != null ? `<div class="muted small">Original AI estimate: ${range(o.low, o.high)}${o.platform ? ' · ' + esc(o.platform) : ''} <i>(replaced by the sold evidence)</i></div>` : ''}</div>`;
+}
 function ebayLine(it) {
+  if (it.source === 'ebay_evidence') return ''; // shown in the value box instead
   const r = latestResult(it);
   if (!r) return '';
   const o = r.result.observed;
@@ -1068,7 +1093,13 @@ function ebaySection(it) {
   const cur = ss[0] || null;
   const shown = latestResult(it);
   let h = '';
-  if (shown) h += evResult(shown);
+  const used = it.ev && it.ev.session;
+  if (used) {
+    const u = ss.find((x) => x.id === used);
+    if (u) h += `<div class="small" style="margin:4px 0">✓ <b>This item's value uses the search “${esc(u.keywords)}”</b> (${u.result.observed.exact_sales} exact sale${u.result.observed.exact_sales === 1 ? '' : 's'}). Searches are never added together, so a sale found twice is never counted twice.</div>`;
+    if (u && u !== shown) h += evResult(u) + '<hr>';
+  }
+  if (shown) h += (used && shown.id !== used ? '<div class="small"><b>Most recent search (not used for the value):</b></div>' : '') + evResult(shown);
   if (cur && cur !== shown) h += `<div class="small" style="margin-top:8px"><b>Latest search:</b> ${esc(cur.keywords)}</div>`;
   if (cur) {
     if (cur.shots.length) h += `<div class="strip">${cur.shots.map((p) => `<div class="thumb"><img src="${evSrc(p.id)}" data-act="evshot" data-eid="${p.id}" alt=""></div>`).join('')}</div>`;
@@ -1117,7 +1148,7 @@ async function addEvidence(files) {
 }
 
 function researchDetails(it) {
-  const val = it.ai_val, idr = it.ai_id;
+  const val = it.ai_val_research !== undefined ? it.ai_val_research : it.ai_val, idr = it.ai_id;
   let h = '';
   if (idr) {
     h += `<div class="small"><b>Identification</b> (${esc(idr.id_confidence)} confidence): ${esc(idr.item_type)}${idr.materials ? ' · ' + esc(idr.materials) : ''}<br>
@@ -1250,8 +1281,19 @@ async function patch(id, body) {
   return r.item;
 }
 
+// eBay sold evidence that the item is worth selling (2.2.1).
+function evidenceRisk(it) {
+  if (!it || !it.ev || it.source !== 'ebay_evidence') return null;
+  const min = (S && S.settings && S.settings.minNet) || 20;
+  if (it.ev.low >= 0.75 * min || (it.net != null && it.net >= min)) {
+    return `eBay sold evidence: ${it.ev.sales} exact sale${it.ev.sales === 1 ? '' : 's'} at ${it.ev.low === it.ev.high ? money2c(it.ev.low) : money2c(it.ev.low) + '–' + money2c(it.ev.high)}${it.net != null ? `, about ${money(it.net)} to you on eBay` : ''}.`;
+  }
+  return null;
+}
 function disposalRisk(it) {
   if (!it) return null;
+  const ev = evidenceRisk(it);
+  if (ev) return ev;
   if (!it.identified) return 'This item has not been identified yet.';
   if (['queued', 'running'].includes(it.research_state)) return 'Research on this item is still running.';
   if (it.verdict === 'blue') return 'The AI says this item needs more research.';
@@ -1268,8 +1310,12 @@ async function decide(id, st, force) {
   if (!force && (st === 'donate' || st === 'trash')) {
     const risk = disposalRisk(it);
     if (risk) {
-      sheet(`<h2>${st === 'donate' ? 'Donate' : 'Trash'} ${pad(it.num)}?</h2><div class="banner warn">⚠️ ${esc(risk)} It might be worth more than it looks.</div><div class="stack">
-        <button class="full primary" data-act="researchfirst" data-id="${id}">🔎 Check its value first</button>
+      const evr = evidenceRisk(it);
+      sheet(`<h2>${st === 'donate' ? 'Donate' : 'Trash'} ${pad(it.num)}?</h2>${evr
+        ? `<div class="banner bad">⚠️ <b>${esc(evr)}</b> ${st === 'donate' ? 'Donating' : 'Trashing'} it may give that money away.</div>`
+        : `<div class="banner warn">⚠️ ${esc(risk)} It might be worth more than it looks.</div>`}<div class="stack">
+        ${evr ? `<button class="full primary" data-act="sellinstead" data-id="${id}">💵 Sell it instead</button>` : ''}
+        ${evr ? '' : `<button class="full primary" data-act="researchfirst" data-id="${id}">🔎 Check its value first</button>`}
         <button class="full" data-act="decideforce" data-id="${id}" data-st="${st}">${st === 'donate' ? '🎁 Donate anyway' : '🗑️ Trash anyway'}</button>
         <button class="full" data-act="closesheet">Cancel</button></div>`);
       return;
@@ -1288,7 +1334,8 @@ async function bulkDecide(st, skipRisky) {
     const risky = list.filter((x) => disposalRisk(x));
     if (risky.length) {
       sheet(`<h2>${DECIDE_LABEL[st]} ${list.length} items?</h2>
-        <div class="banner warn">⚠️ ${risky.length} of them might be worth checking first (not identified yet, still being priced, possibly collectible or flagged): ${risky.slice(0, 12).map((x) => pad(x.num)).join(', ')}${risky.length > 12 ? '…' : ''}</div>
+        ${list.filter((x) => evidenceRisk(x)).length ? `<div class="banner bad">⚠️ <b>${list.filter((x) => evidenceRisk(x)).length} have eBay sold evidence that they are worth selling:</b> ${list.filter((x) => evidenceRisk(x)).slice(0, 12).map((x) => `${pad(x.num)} (${x.ev.sales} sold ${money(x.ev.low)}${x.ev.high !== x.ev.low ? '–' + money(x.ev.high) : ''})`).join(', ')}</div>` : ''}
+        <div class="banner warn">⚠️ ${risky.length} of them might be worth checking first (eBay sold evidence, not identified yet, still being priced, possibly collectible or flagged): ${risky.slice(0, 12).map((x) => pad(x.num)).join(', ')}${risky.length > 12 ? '…' : ''}</div>
         <div class="stack"><button class="full primary" data-act="bulkdecidego" data-st="${st}" data-skip="1">${DECIDE_LABEL[st]} the other ${list.length - risky.length}</button>
         <button class="full" data-act="bulkdecidego" data-st="${st}" data-skip="0">${DECIDE_LABEL[st]} all ${list.length}</button>
         <button class="full" data-act="closesheet">Cancel</button></div>`);
@@ -1790,7 +1837,7 @@ async function uploadRestorePhotos(list, out) {
     for (let attempt = 0; attempt < 3 && !done; attempt++) {
       try {
         const r = await fetch(e.sessionId
-          ? `/api/items/${e.itemId}/evidence/${e.photoId}?restore=1&session=${encodeURIComponent(e.sessionId)}&pos=${e.pos}`
+          ? `/api/items/${e.itemId}/evidence/${e.photoId}?restore=1&session=${encodeURIComponent(e.sessionId)}&pos=${e.pos}${e.created ? '&created=' + e.created : ''}`
           : `/api/items/${e.itemId}/photos/${e.photoId}?restore=1&pos=${e.pos}`, {
           method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/jpeg' }, body: await e.entry.blob()
         });
@@ -1826,7 +1873,7 @@ async function restore(file) {
       const m = e.name.match(/^photos\/([^/]+)\/(\d+)_([^/]+)\.jpg$/i);
       if (m) list.push({ itemId: m[1], pos: parseInt(m[2], 10), photoId: m[3], entry: e });
       const v = e.name.match(/^evidence\/([^/]+)\/([^/]+)\/(\d+)_([^/]+)\.jpg$/i);
-      if (v) list.push({ itemId: v[1], sessionId: v[2], pos: parseInt(v[3], 10), photoId: v[4], entry: e });
+      if (v) list.push({ itemId: v[1], sessionId: v[2], pos: parseInt(v[3], 10), photoId: v[4], entry: e, created: ((data.evidence || []).find((x) => x.id === v[4]) || {}).created_at });
     }
     const res = await uploadRestorePhotos(list, out);
     restoreFailed = res.failed;
@@ -1876,6 +1923,7 @@ async function handleAction(e, el) {
       case 'addphoto': return openCamera(id, false);
       case 'addgallery': return openCamera(id, true);
       case 'decide': return decide(id, el.dataset.st);
+      case 'sellinstead': sheet(null); return decide(id, 'ready');
       case 'tkpick': sheet(null); await patch(id, { status: 'trash', trash_kind: el.dataset.k || null }); return afterDecision(el.dataset.k === 'donate' ? 'Saved: DONATE' : el.dataset.k === 'trash' ? 'Saved: TRASH' : 'Saved: TRASH / DONATE');
       case 'sellphotos': sheet(null); openCamera(id, false, 'listing'); return;
       case 'sellskip': sheet(null); return afterDecision('Saved: SELL');
