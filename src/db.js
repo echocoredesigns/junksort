@@ -4,7 +4,7 @@
 
 import { migrateV5 } from './quickcheck.js';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const MIGRATIONS = {
   1: [
@@ -176,6 +176,13 @@ async function migrateV4(env) {
   ]);
 }
 
+// Version 6 (JunkSort 2.4): per-item "Sell on" choice (eBay / Facebook / Both). Additive only;
+// NULL means "use the remembered choice from Home", so 2.3 keeps working on a v6 database.
+async function migrateV6(env) {
+  await addColumns(env, [['items', 'sell_mode', 'TEXT']]);
+  await env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')`).run();
+}
+
 async function migrateV2(env) {
   for (const [table, col, def] of V2_COLUMNS) {
     if ((await columnsOf(env, table)).has(col)) continue;
@@ -219,6 +226,7 @@ async function runMigrations(env) {
     if (next === 3) { await migrateV3(env); current = 3; continue; }
     if (next === 4) { await migrateV4(env); current = 4; continue; }
     if (next === 5) { await migrateV5(env); current = 5; continue; }
+    if (next === 6) { await migrateV6(env); current = 6; continue; }
     const stmts = MIGRATIONS[next].map((s) => env.DB.prepare(s));
     stmts.push(env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).bind(String(next)));
     await env.DB.batch(stmts);
@@ -244,16 +252,17 @@ export const DEFAULT_SETTINGS = {
   shipPref: 'local',          // legacy (v1); replaced by marketPref
   marketPref: 'ebay',         // ebay | balanced | local
   markets: { ebay: true, facebook: true, vinted: true, mercari: false, poshmark: false, craigslist: false, offerup: false },
-  camera: 'batch',            // batch (in-app camera) | phone (phone's camera app)
+  camera: 'phone',            // phone (phone's camera app, default since 2.4) | batch (in-app camera)
   freeShipping: false,        // false = buyer pays shipping (default); true = owner offers free shipping
   budget: 10,                 // US dollars per calendar month (hard cap)
   idQuality: 'best',          // best | economy
-  autoResearch: true,
+  autoResearch: false,        // 2.4: identification only; AI price research runs only when asked
   priceDrops: true,
   dropEveryDays: 7,
   dropPercent: 15,
   giveUpDays: 21,
   testMode: false,
+  sellMode: 'ebay',           // 2.4: remembered "Sell on" choice on Home: ebay | facebook | both
   ebayThreshold: 30           // eBay quick check: one matching sale at/above this (item + shipping) = worth selling
 };
 
@@ -289,6 +298,7 @@ export async function saveSettings(env, patch) {
     clean.markets = m;
   }
   if ('testMode' in patch) clean.testMode = !!patch.testMode;
+  if ('sellMode' in patch && ['ebay', 'facebook', 'both'].includes(patch.sellMode)) clean.sellMode = patch.sellMode;
   if ('ebayThreshold' in patch) clean.ebayThreshold = num(patch.ebayThreshold, 1, 100000, cur.ebayThreshold);
   if ('giveUpDays' in patch) clean.giveUpDays = num(patch.giveUpDays, 3, 365, cur.giveUpDays);
   await setMeta(env, 'settings', JSON.stringify(clean));

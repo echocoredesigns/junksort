@@ -9,7 +9,7 @@ import { checksFor, createCheck, importCheck, deleteCheck, importChecksFromBacku
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 const LIST_COLS = `id, num, status, research_state, research_error, needs_info, created_at, updated_at, listed_at,
   sold_price, sold_expenses, location, is_test, condition, ask_price, user_title, summary, edit_rev, ai_val_rev, trash_kind,
-  kind, bundle_id, archived_at, done_at, chosen_platform, listed_on, original_price, donated_on, charity, export_folder`;
+  kind, bundle_id, archived_at, done_at, chosen_platform, listed_on, original_price, donated_on, charity, export_folder, sell_mode`;
 const HOLD_MS = 10 * 60000; // batch camera: identify waits until the item is finished (or 10 min after its last photo)
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
@@ -51,7 +51,8 @@ function listEntry(it) {
     has_function: s.has_function !== false, retail_low: s.retail_low ?? null, retail_high: s.retail_high ?? null,
     original_price: it.original_price ?? null, unexported: s.unexported || 0,
     source: s.source || null, ev: s.ev || null, orig: s.orig || null,
-    donated_on: it.donated_on || null, charity: it.charity || null, export_folder: it.export_folder || null
+    donated_on: it.donated_on || null, charity: it.charity || null, export_folder: it.export_folder || null,
+    sell_mode: it.sell_mode || null
   };
 }
 
@@ -125,6 +126,13 @@ async function state(env, since) {
     out.changed = results.map(listEntry);
     out.deleted = del.map((d) => d.id);
     return out;
+  }
+  if (!(await getMeta(env, 'v24_defaults'))) {
+    // 2.4, once: identification-only (no automatic AI price research) and the phone's own camera.
+    // The owner can turn either back on in Settings; nothing already researched is removed.
+    await saveSettings(env, { autoResearch: false, camera: 'phone' });
+    await setMeta(env, 'v24_defaults', '1');
+    out.settings = await getSettings(env);
   }
   if ((await getMeta(env, 'summary_v')) !== '4') {
     // 2.2.1/2.2.2: rebuild every item's summary once with the current valuation rules (no AI calls).
@@ -296,6 +304,7 @@ async function patchItem(env, ctx, itemId, body, origin) {
   if ('sold_price' in body) set('sold_price', numv(body.sold_price));
   if ('sold_expenses' in body) set('sold_expenses', numv(body.sold_expenses));
   if ('is_test' in body) set('is_test', body.is_test ? 1 : 0);
+  if ('sell_mode' in body) set('sell_mode', ['ebay', 'facebook', 'both'].includes(body.sell_mode) ? body.sell_mode : null); // this item only
   if ('chosen_platform' in body) {
     const k = body.chosen_platform && MARKETS[body.chosen_platform] ? body.chosen_platform : null;
     set('chosen_platform', k);
@@ -676,7 +685,7 @@ const ITEM_COLS = ['id', 'num', 'created_at', 'updated_at', 'status', 'research_
   'user_title', 'user_notes', 'location', 'ai_id', 'ai_id_at', 'ai_val', 'ai_val_at', 'ai_val_rev', 'edit_rev', 'listing', 'listing_at',
   'ask_price', 'trash_kind', 'decided_at', 'listed_at', 'sold_at', 'sold_price', 'sold_expenses', 'cost_total', 'is_test',
   'id_rev', 'ai_id_rev', 'listing_rev', 'kind', 'bundle_id', 'archived_at', 'done_at', 'chosen_platform', 'listings', 'listed_on',
-  'export_folder', 'donated_on', 'charity', 'original_price'];
+  'export_folder', 'donated_on', 'charity', 'original_price', 'sell_mode'];
 
 // Import is safe to repeat: an item is only replaced if the backup copy is at least as new.
 async function importBackup(env, body) {

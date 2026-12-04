@@ -227,7 +227,9 @@ async function applyIdentify(env, job, item, data, s) {
   // Never start resale research against the owner's decision (Keep / Donate / Trash).
   if (!['new', 'ready', 'listed'].includes(fresh.status)) return 'ok';
   const wantsToSell = ['ready', 'listed'].includes(fresh.status); // e.g. the camera's Sell toggle
-  if (wantsToSell || (s.autoResearch && researchWorthIt(data, s)) || fresh.ai_val) await enqueue(env, fresh, 'research');
+  // 2.4: automatic AI price research only when the owner turned it on in Settings (off by default).
+  // Identification and listing writing never depend on it; earlier research is kept as is.
+  if (s.autoResearch && (wantsToSell || researchWorthIt(data, s) || fresh.ai_val)) await enqueue(env, fresh, 'research');
   return 'ok';
 }
 
