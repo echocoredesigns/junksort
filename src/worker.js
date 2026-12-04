@@ -606,10 +606,10 @@ async function exportPlan(env, body) {
   const mode = body.mode === 'items' ? 'items' : 'new';
   let items;
   if (mode === 'new') {
-    // Default: photos never exported yet, of items being sold (identified ones only, so the
-    // folder gets a real name). Lots include their items' photos in the lot's folder.
+    // 3.0: photos never exported yet, of every item not kept/donated/trashed/sold (identified ones
+    // only, so the folder gets a real name). They go to the phone's Selling folder as soon as they're taken.
     const { results } = await env.DB.prepare(
-      `SELECT * FROM items WHERE status IN ('ready','listed') AND bundle_id IS NULL AND archived_at IS NULL ORDER BY num`).all();
+      `SELECT * FROM items WHERE status IN ('new','ready','listed') AND bundle_id IS NULL AND archived_at IS NULL ORDER BY num`).all();
     items = results;
   } else {
     const ids = Array.isArray(body.ids) ? body.ids.slice(0, 200) : [];

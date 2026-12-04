@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.4.0-dev';
+const APP_VERSION = '3.0.0-dev';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -359,14 +359,20 @@ function openCamera(itemId = null, gallery = false, purpose = null) {
 async function handleFiles(files) {
   if (!files || !files.length) return;
   const target = camTarget; camTarget = null;
-  // From the Scan button each gallery photo becomes its own item; for "Add photos" all attach to one item.
+  // 3.0: photos picked together are one item (several angles of the same thing).
+  // For "Add photos" they all attach to the item being viewed.
+  const newId = target ? null : uuid();
+  const many = !target && files.length > 1;
+  let i = 0;
   for (const f of files) {
     const blob = await compress(f);
-    const itemId = target ? target.itemId : uuid();
-    await idb.put({ photoId: uuid(), itemId, create: !target, purpose: target ? target.purpose : null, gen: S && S.gen, blob, ts: Date.now() });
-    if (!target) lastScanned = itemId;
+    const itemId = target ? target.itemId : newId;
+    await idb.put({ photoId: uuid(), itemId, create: !target && i === 0, batch: many || undefined, purpose: target ? target.purpose : null, gen: S && S.gen, blob, ts: Date.now() + i });
+    i++;
   }
-  toast(target ? 'Photo added' : files.length > 1 ? `${files.length} items saved` : 'Saved. Identifying…');
+  if (many) await idb.put({ photoId: 'release-' + newId, type: 'release', itemId: newId, ts: Date.now() + i });
+  if (!target) lastScanned = newId;
+  toast(target ? 'Photo added' : many ? `1 item with ${files.length} photos saved. Identifying…` : 'Saved. Identifying…');
   pending = await idb.all();
   render();
   flushOutbox();
@@ -598,7 +604,7 @@ function queueCounts() {
 
 function sellingPhotosToExport() {
   let n = 0;
-  for (const it of (S ? S.items : [])) if (isActive(it) && ['ready', 'listed'].includes(it.status) && (it.identified || it.kind === 'bundle')) n += it.unexported || 0;
+  for (const it of (S ? S.items : [])) if (isActive(it) && ['new', 'ready', 'listed'].includes(it.status) && !it.bundle_id && (it.identified || it.kind === 'bundle')) n += it.unexported || 0;
   return n;
 }
 
@@ -622,14 +628,13 @@ function renderScan() {
       <button class="homebtn" data-act="scan"><span class="big">📷</span>Take Photo</button>
       <button class="homebtn" data-act="gallery"><span class="big">🖼️</span>From Gallery</button>
     </div>
-    <div class="seg"><span class="muted small">Sell on</span>${Object.entries(SELL_MODE).map(([k, v]) => `<button class="segb${mode === k ? ' on' : ''}" data-act="sellmode" data-m="${k}">${v}</button>`).join('')}</div>
     <button class="primary full reviewbtn" data-act="review"${q.review ? '' : ' disabled'}>▶ Ready to Review (${q.review})</button>
     <div class="tiles">${tile('sell', '💵', 'Sell')}${tile('kept', '🏠', 'Keep')}${tile('donate', '🎁', 'Donate')}${tile('trash', '🗑️', 'Trash')}</div>
     ${up || q.identifying || q.researching || q.needs || q.failed || q.budget ? `<div class="chips">
       ${up ? `<span class="chip qchip"><b>${up}</b> uploading</span>` : ''}${st(q.identifying, 'identifying', 'processing')}${st(q.researching, 'researching', 'processing')}
       ${st(q.needs, 'need photos', 'needs_info')}${st(q.failed, 'failed: retry', 'processing')}${st(q.budget, 'waiting for budget', 'processing')}</div>` : ''}
-    <div class="row scanlinks"><a class="btn" href="#/progress">📈 Progress</a><button data-act="exportnew"${exp ? '' : ' disabled'}>📁 Export${exp ? ` ${exp}` : ''} photos</button></div>
-    ${!items.length && !pending.length ? '<p class="muted">Tap Take Photo for each item. JunkSort identifies it; then tap Ready to Review to sort.</p>' : ''}`;
+    <div class="row scanlinks"><a class="btn" href="#/progress">📈 Progress</a><button data-act="exportnew"${exp ? '' : ' disabled'}>📁 ${exp ? `Save ${exp} photo${exp === 1 ? '' : 's'}` : 'Photos saved'}</button></div>
+    ${!items.length && !pending.length ? '<p class="muted">Take one or more photos of an item. JunkSort saves them to Pictures/Selling, identifies the item and writes eBay and Facebook listings on request. Then sort it.</p>' : ''}`;
 }
 
 // ---------------- Ready to Review: one item after another, oldest first ----------------
@@ -799,62 +804,33 @@ async function renderItem(id) {
     ${researchLine(it) ? `<div class="muted small" style="margin-top:4px">${researchLine(it)} ${it.research_state === 'failed' ? `<button class="chip" data-act="run" data-kind="${it.ai_id || lot ? 'research' : 'identify'}">Retry</button>` : ''}</div>` : ''}
     ${needs.length && it.needs_info ? `<div class="needs"><b>📸 The AI needs more photos:</b><ul>${needs.map((n) => `<li><b>${esc(n.what)}</b></li>`).join('')}</ul>
       <button class="primary full" data-act="addphoto" data-id="${it.id}">📷 Take these photos</button></div>` : ''}
-    ${evidenceOneLine(it)}
-    ${qcStatusLine(it, mode)}
+    ${it.bundle_id ? '' : listingCard(it)}
     ${decideButtons(it)}
     ${doneButtons(it)}
 
-    ${lot || it.bundle_id ? '' : `<div class="seg"><span class="muted small">Sell on</span>${Object.entries(SELL_MODE).map(([k, v]) => `<button class="segb${mode === k ? ' on' : ''}" data-act="itemmode" data-m="${k}">${v}</button>`).join('')}</div>`}
-    ${mode !== 'facebook' ? quickCheckCard(it) : ''}
-    ${mode !== 'ebay' && !lot ? fbLink(it) : ''}
-
     ${lot ? lotSection(it) : ''}
-    ${showListings ? listingSection(it, plan) : ''}
+    ${showListings ? afterPostingCard(it, plan) : ''}
 
     <details data-k="more">
       <summary>More details</summary>
-      ${it.source === 'ebay_evidence' ? evidenceValueBox(it, mo) : ''}
       ${it.source !== 'ebay_evidence' && (it.low != null || it.high != null || it.verdict) ? `<div class="summary"><div class="muted small">AI estimate (not marketplace research)</div>${verdictBadge(it.verdict, true)}
         ${it.low != null || it.high != null ? `<div class="sumline"><b>${range(it.low, it.high)}</b>${where ? ` · ${it.chosen_platform ? '' : 'best: '}${esc(where)}` : ''}</div>` : ''}
         ${net != null ? `<div class="small">≈ <b>${money(net)}</b> to you <span class="muted">(estimate)</span></div>` : ''}
         ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
-      ${ebayLine(it)}
       ${!lot && !it.bundle_id && (it.bundle_hint || (val && val.sell_mode === 'bundle')) && it.status === 'new' ? '<div class="banner info">💡 Probably worth bundling with similar items (see "Bundle ideas").</div>' : ''}
       ${!lot && !it.bundle_id ? `<details data-k="cond"><summary>Condition</summary>${conditionBlock(it, canWork)}</details>` : ''}
       ${!decidedOther && !it.bundle_id ? updateBlock(it) : ''}
-      ${!decidedOther && !it.bundle_id ? `<details data-k="prices">
-        <summary>Prices &amp; marketplaces (AI estimates)</summary>
-        ${(it.low != null || it.high != null) ? `<div class="muted small">${it.source === 'ebay_evidence' ? 'Based on your eBay sold evidence (other marketplaces: AI estimates)' : val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)'}</div>
-        <div class="prices">
-          <div><small>Estimated value</small><b>${range(it.low, it.high)}</b></div>
-          <div><small>${it.chosen_platform ? 'Your marketplace' : 'Best marketplace'}</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div>
-          ${mo ? `<div><small>Expected sale price</small><b>${money(mo.expected)}</b></div>
-          <div><small>Suggested asking price</small><b>${money(mo.list_price)}</b></div>
-          <div><small>Quick sale</small><b>${money(mo.quick_sale)}</b></div>
-          <div><small>Lowest offer to accept</small><b>${money(mo.min_offer)}</b></div>
-          <div><small>Est. net (at expected price)</small><b>${money(mo.net)}</b></div>` : ''}
-        </div>` : '<p class="muted small">No price yet.</p>'}
-        ${val && val.comparison ? comparisonCard(it) : (val || (it.identified && !lot) ? `<button class="full" data-act="run" data-kind="research" style="margin:8px 0">📊 Compare marketplaces (one AI request, a few cents)</button>` : '')}
-      </details>` : ''}
-      <details data-k="ebay">
-        <summary>📈 eBay Product Research screenshots${ebayCount(it)}</summary>
-        ${ebaySection(it)}
-      </details>
       ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length && ['new', 'ready'].includes(it.status) ? `<details data-k="bundle"><summary>Bundle ideas (${it.suggestions.length})</summary>${suggestSection(it)}</details>` : ''}
       <details data-k="photos">
         <summary>Photos (${photos.length})</summary>
         ${photos.length ? `<div class="strip">${photos.map((p, i) => `<div class="thumb${i === 0 ? ' sel' : ''}"><img src="${photoSrc(p.id)}" data-act="${p.own === false ? 'view' : 'photomenu'}" data-pid="${p.id}" data-i="${i}" alt="">${p.from_num ? `<span class="thumbnum">${pad(p.from_num)}</span>` : ''}${p.exported_at ? '<span class="thumbsaved">📁</span>' : ''}</div>`).join('')}</div>` : ''}
         <div class="stack">
           <div class="row"><button data-act="addphoto" data-id="${it.id}">📷 Add photos</button><button data-act="addgallery" data-id="${it.id}">🖼️ From gallery</button></div>
-          ${!selling ? `<button class="full" data-act="itemphotos">📁 Save photos to phone</button>` : ''}
+          <button class="full" data-act="itemphotos">📁 Save photos to Pictures/Selling</button>
           <button class="full" data-act="exportitem">More ways to save (download, ZIP, save all again)</button>
           <button class="full" data-act="sharephotos">↗️ Share photos (send to an app, not saved to the folder)</button>
-          <div class="muted small">📁 = already saved to Pictures/JunkSort. Photos stay inside JunkSort unless you save or share them.</div>
+          <div class="muted small">📁 = already saved to Pictures/Selling. Photos stay inside JunkSort unless you save or share them.</div>
         </div>
-      </details>
-      <details data-k="research">
-        <summary>Research &amp; sources</summary>
-        ${researchDetails(it)}
       </details>
       <details data-k="notes">
         <summary>Original price, notes &amp; more</summary>
@@ -862,13 +838,14 @@ async function renderItem(id) {
         <label>Storage location (optional)</label><input id="loc" type="text" value="${esc(it.location || '')}" placeholder="e.g. Garage shelf 2">
         <label>Notes for the AI (optional)</label><textarea id="notes" placeholder="e.g. Has original box, small chip on lid">${esc(it.user_notes || '')}</textarea>
         <button class="full" data-act="savenotes" style="margin-top:8px">Save</button>
-        <div class="row" style="margin-top:8px">${lot ? '' : '<button data-act="run" data-kind="identify">🔁 Re-identify</button>'}<button data-act="run" data-kind="research">🔎 AI price research</button></div>
+        <div class="row" style="margin-top:8px">${lot ? '' : '<button data-act="run" data-kind="identify">🔁 Re-identify</button>'}</div>
         <div class="row" style="margin-top:8px"><button data-act="setstatus" data-st="new">↩️ Undecide</button><button data-act="toggletest">${it.is_test ? 'Unmark test' : 'Mark as test'}</button></div>
         <button class="full" data-act="archive" style="margin-top:8px">${it.archived ? '↩️ Restore to active' : '🗄️ Archive (hide from lists)'}</button>
         <p class="muted small">Scanned ${new Date(it.created_at).toLocaleDateString()} · AI cost so far ${money2(it.cost_total)}</p>
       </details>
       <button class="full deletebtn" data-act="delete">🗑 Delete ${lot ? 'lot' : 'item'} permanently</button>
     </details>`;
+  bindListingBoxes(it);
 }
 
 // Condition comes from the owner and always wins over what the AI guessed from the photos.
@@ -1007,7 +984,7 @@ function listingSection(it, plan) {
       <button class="primary" data-act="itemphotos">📁 Save photos to phone</button>
       <button class="primary" data-act="openmarket">🛒 Open ${esc(shortPlatform(name).replace('FACEBOOK', 'Facebook').replace('EBAY', 'eBay'))}</button>
     </div>
-    <div class="muted small">${own.length ? (saved >= own.length ? `✓ All ${own.length} photos are in Pictures/JunkSort${it.export_folder ? '/' + esc(it.export_folder) : ''}` : saved ? `${saved} of ${own.length} photos saved · ${own.length - saved} new to save` : `${own.length} photos not saved to the phone yet`) : 'No photos yet'}</div>` : ''}`;
+    <div class="muted small">${own.length ? (saved >= own.length ? `✓ All ${own.length} photos are in Pictures/Selling${it.export_folder ? '/' + esc(it.export_folder) : ''}` : saved ? `${saved} of ${own.length} photos saved · ${own.length - saved} new to save` : `${own.length} photos not saved to the phone yet`) : 'No photos yet'}</div>` : ''}`;
   if (!l || !l.title) h += `<div class="card">${working ? `<span class="spin">⏳</span> ${researching ? 'Waiting for the price research, then writing your listing…' : 'Writing your listing…'}` : `<button class="full" data-act="genlisting" data-k="${k}">✍️ Write ${esc(name)} listing</button><div class="muted small">Uses the existing research (no new web search).</div>`}</div>`;
   else h += `<div class="card">
       ${l.stale && l.edited ? `<div class="banner info">You edited this listing yourself, so it was kept as is. Check it still matches the condition and details. <button class="chip" data-act="genlisting" data-k="${k}">Replace with a new one</button></div>` : ''}
@@ -1038,6 +1015,71 @@ function listingSection(it, plan) {
       <button class="full" data-act="undosale">↩️ Undo sale (recorded by mistake)</button>` : ''}
     </div></div>`;
   return h;
+}
+
+// ---------------- 3.0 listing card: eBay / Facebook title + description, editable, one-tap copy ----------------
+const TITLE_LIMIT = { ebay: 80, facebook: 100 };
+function listingCard(it) {
+  if (!['ebay', 'facebook'].includes(listingKey)) listingKey = (S && S.settings && S.settings.sellMode === 'facebook') ? 'facebook' : 'ebay';
+  const k = listingKey, name = k === 'ebay' ? 'eBay' : 'Facebook';
+  const l = (it.listings || {})[k];
+  const working = (it.jobs || []).some((j) => j.kind === 'listing' && (j.platform === k || !j.platform) && ['queued', 'submitted', 'finishing', 'blocked'].includes(j.state));
+  const est = it.low != null || it.high != null ? `<div class="muted small">AI rough estimate: <b>${range(it.low, it.high)}</b> (a guess from the photos, not sold prices)</div>` : '';
+  let h = `<div class="card lcard">
+    <div class="seg">${['ebay', 'facebook'].map((x) => `<button class="segb${x === k ? ' on' : ''}" data-act="ltab" data-k="${x}">${x === 'ebay' ? 'eBay' : 'Facebook'}${(it.listings || {})[x] && it.listings[x].title ? ' ✓' : ''}</button>`).join('')}</div>`;
+  if (!l || !l.title) {
+    h += working ? `<div class="small"><span class="spin">⏳</span> ${it.identified ? `Writing your ${name} title and description…` : 'Identifying first, then writing…'}</div>`
+      : `<button class="primary full" data-act="genlisting" data-k="${k}">✍️ Write ${name} title &amp; description</button>`;
+  } else {
+    const max = TITLE_LIMIT[k], n = l.title.length;
+    h += `${working ? '<div class="small"><span class="spin">⏳</span> Rewriting…</div>' : ''}
+      ${l.warnings && l.warnings.length ? `<div class="banner warn small">${l.warnings.map(esc).join(' ')}</div>` : ''}
+      <div class="row lhead"><label>Title</label><span class="small muted" id="ltn">${n}/${max}</span></div>
+      <textarea id="lt" class="ltitle" rows="2" data-k="${k}">${esc(l.title)}</textarea>
+      <button class="full" data-act="copy" data-what="title">📋 Copy title</button>
+      <label>Description</label>
+      <textarea id="ld" class="ldesc" data-k="${k}">${esc(l.description)}</textarea>
+      <button class="full" data-act="copy" data-what="desc">📋 Copy description</button>
+      <div class="muted small">Tap in the boxes to fix or add anything the AI can't see. Changes save automatically.${k === 'facebook' ? ' Key words are in the first 60 characters, where Facebook cuts titles off.' : ''}</div>
+      <button class="smallbtn" data-act="genlisting" data-k="${k}" style="margin-top:6px">🔁 Rewrite from scratch</button>`;
+  }
+  return h + est + '</div>';
+}
+
+function bindListingBoxes(it) {
+  const t = $('#lt'), d = $('#ld');
+  if (!t || !d) return;
+  const k = t.dataset.k, max = TITLE_LIMIT[k];
+  const grow = (el) => { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px'; };
+  const count = () => { const c = $('#ltn'); if (c) { c.textContent = `${t.value.length}/${max}`; c.classList.toggle('over', t.value.length > max); } };
+  t.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); }); // a title is one line
+  t.addEventListener('input', () => { t.value = t.value.replace(/\n/g, ' '); count(); grow(t); });
+  d.addEventListener('input', () => grow(d));
+  const save = async () => {
+    const l = (it.listings || {})[k] || {};
+    if (t.value === l.title && d.value === l.description) return;
+    try { await patch(it.id, { listing: { key: k, title: t.value.trim(), description: d.value } }); toast('Saved'); } catch (e) { toast('Not saved: ' + e.message); }
+  };
+  t.addEventListener('change', save); d.addEventListener('change', save);
+  count(); grow(t); grow(d);
+}
+
+// After posting: asking price, "I posted it", record sale (moved off the main screen in 3.0).
+function afterPostingCard(it, plan) {
+  const k = ['ebay', 'facebook'].includes(listingKey) ? listingKey : 'ebay';
+  const name = (MKT[k] || {}).name || k;
+  const l = (it.listings || {})[k];
+  const listedHere = (it.listed_on || []).includes(k);
+  const price = (l && l.price) ?? it.ask_price ?? '';
+  return `<details data-k="posted"><summary>After posting on ${esc(name)}</summary><div class="card">
+    <label>Your asking price on ${esc(name)} ($, optional)</label><input id="ask" data-k="${k}" data-main="1" type="number" inputmode="decimal" value="${price}">
+    <div class="stack">
+    ${it.status !== 'sold' ? (listedHere ? `<button class="full" data-act="unlisted" data-k="${k}">✓ Listed on ${esc(name)} (tap to undo)</button>`
+      : `<button class="full" data-act="listedon" data-k="${k}">✅ I posted it on ${esc(name)}</button>`) : ''}
+    ${['listed', 'ready'].includes(it.status) ? `<button class="full d-sell" data-act="sold">💰 Record sale</button>` : ''}
+    ${it.status === 'sold' ? `<div><b>Sold for ${money(it.sold_price)}</b> <button class="chip" data-act="sold">Edit amount</button></div>
+      <button class="full" data-act="undosale">↩️ Undo sale (recorded by mistake)</button>` : ''}
+    </div></div></details>`;
 }
 
 function shortPlatform(p) {
@@ -1410,7 +1452,7 @@ function renderSettings() {
     </div>
     <div class="card stack">
       <b>Photo folder</b>
-      <div class="muted small">Selling photos are saved to Pictures/JunkSort/001 - Item name/ so the eBay and Facebook apps can pick them.</div>
+      <div class="muted small">Photos are saved to Pictures/Selling/001 - Item name/ so the eBay and Facebook apps can pick them.</div>
       <button class="full" data-act="folderpick">📁 Choose or change folder</button>
     </div>
     <button class="full" data-act="logout">Lock this phone (log out)</button>
@@ -1651,7 +1693,7 @@ function exportPhotosSheet(list, label) {
 
 let folderHandle = null; // remembered for this session; also stored on the phone for next time
 async function getPhotoFolder(forcePick) {
-  let root = forcePick ? null : (folderHandle || await idb.kvGet('photoDir').catch(() => null));
+  let root = forcePick ? null : (folderHandle || await idb.kvGet('sellingDir').catch(() => null));
   if (root && typeof root.queryPermission !== 'function') root = null;
   if (root) {
     let perm = await root.queryPermission({ mode: 'readwrite' }).catch(() => 'denied');
@@ -1660,17 +1702,31 @@ async function getPhotoFolder(forcePick) {
   }
   if (!root) {
     root = await window.showDirectoryPicker({ id: 'junksort-photos', mode: 'readwrite', startIn: 'pictures' });
-    await idb.kvSet('photoDir', root).catch(() => {});
+    await idb.kvSet('sellingDir', root).catch(() => {});
   }
   folderHandle = root;
-  // Pick "Pictures" and JunkSort makes Pictures/JunkSort; if you picked a JunkSort folder, it's used as is.
-  return root.name.toLowerCase() === 'junksort' ? root : root.getDirectoryHandle('JunkSort', { create: true });
+  // 3.0: photos go to Pictures/Selling. Pick the Selling folder itself (or Pictures: Selling is used/made inside it).
+  return root.name.toLowerCase() === 'selling' ? root : root.getDirectoryHandle('Selling', { create: true });
+}
+
+// 3.0: photos go to the Selling folder on their own, as soon as the item is identified (so its
+// folder gets a real name). Only when the phone already allows it: never pops up a permission prompt.
+let autoSaveAt = 0;
+async function autoSavePhotos() {
+  if (exporting || !('showDirectoryPicker' in window) || Date.now() - autoSaveAt < 15000) return;
+  if (!sellingPhotosToExport()) return;
+  const root = folderHandle || await idb.kvGet('sellingDir').catch(() => null);
+  if (!root || typeof root.queryPermission !== 'function') return;
+  if (await root.queryPermission({ mode: 'readwrite' }).catch(() => 'denied') !== 'granted') return;
+  autoSaveAt = Date.now();
+  folderHandle = root;
+  exportPhotos('new', null, 'folder', { quiet: true });
 }
 
 function folderSetupSheet(then) {
-  sheet(`<h2>📁 Choose where photos go (one time)</h2>
-    <ol class="steps"><li>Tap <b>Choose folder</b>.</li><li>Open <b>Pictures</b>.</li><li>Tap <b>Use this folder</b>, then <b>Allow</b>.</li></ol>
-    <p class="small">JunkSort makes <b>Pictures/JunkSort/001 - Item name/</b> folders. eBay and Facebook can pick photos from them.</p>
+  sheet(`<h2>📁 Choose your Selling folder (one time)</h2>
+    <ol class="steps"><li>Tap <b>Choose folder</b>.</li><li>Open <b>Pictures</b>, then <b>Selling</b>.</li><li>Tap <b>Use this folder</b>, then <b>Allow</b>.</li></ol>
+    <p class="small">Each item gets its own folder: <b>Pictures/Selling/001 - Item name/</b>. eBay and Facebook can pick photos from them. After this, photos save there automatically.</p>
     <p class="muted small">Why Android asks: a web app may only write to a folder you choose. JunkSort can't see any other files. Your phone may ask to allow it again after a restart.</p>
     <div class="row"><button data-act="closesheet">Cancel</button><button class="primary" data-act="folderpick" data-then="${esc(then || '')}">Choose folder</button></div>`);
 }
@@ -1702,7 +1758,7 @@ let exporting = false;
 async function exportPhotos(mode, ids, how, opts = {}) {
   if (exporting) return;
   if (how === 'folder' && !('showDirectoryPicker' in window)) how = 'download';
-  if (how === 'folder' && !folderHandle && !(await idb.kvGet('photoDir').catch(() => null)) && !exportPhotos.setupShown) {
+  if (how === 'folder' && !folderHandle && !(await idb.kvGet('sellingDir').catch(() => null)) && !exportPhotos.setupShown) {
     exportPhotos.setupShown = true;
     exportPhotos.pending = { mode, ids, how, opts };
     return folderSetupSheet('resume');
@@ -1721,13 +1777,14 @@ async function exportPhotos(mode, ids, how, opts = {}) {
       const it = opts.item, n = (it.photo_list || []).filter((p) => p.own !== false).length;
       if (!n) { toast('This item has no photos yet'); return; }
       sheet(`<h2>Photos of ${pad(it.num)} are already saved</h2>
-        <p class="small">All ${n} photo${n === 1 ? ' is' : 's are'} in <b>Pictures/JunkSort${it.export_folder ? '/' + esc(it.export_folder) : ''}</b>. eBay and Facebook can pick them from there.</p>
+        <p class="small">All ${n} photo${n === 1 ? ' is' : 's are'} in <b>Pictures/Selling${it.export_folder ? '/' + esc(it.export_folder) : ''}</b>. eBay and Facebook can pick them from there.</p>
         <div class="stack"><button class="full" data-act="exportgo" data-how="folder" data-ids="${it.id}">📁 Save them again (if you deleted them from the phone)</button>
         <button class="full" data-act="closesheet">OK</button></div>
         <p class="muted small">Saving again never makes duplicates: a photo already in the folder is left as is.</p>`);
       return;
     }
     if (!total) {
+      if (opts.quiet) return;
       toast(plan.waiting ? `${plan.waiting} selling item${plan.waiting > 1 ? 's are' : ' is'} still being identified. Export them a little later.` : 'No new photos to save', 4000);
       return;
     }
@@ -1749,11 +1806,11 @@ async function exportPhotos(mode, ids, how, opts = {}) {
             done++;
           } catch (e) { failed++; }
           if (marks.length >= 10) await flushMarks();
-          toast(`Saved ${done} of ${total}…`, 1200);
+          if (!opts.quiet) toast(`Saved ${done} of ${total}…`, 1200);
         }
       }
       await flushMarks();
-      toast(`📁 Saved ${done} photo${done === 1 ? '' : 's'} to ${base.name === 'JunkSort' ? 'Pictures/JunkSort' : base.name}${failed ? ` · ${failed} failed (not marked, try again)` : ''}`, 5000);
+      toast(`📁 Saved ${done} photo${done === 1 ? '' : 's'} to Pictures/Selling${failed ? ` · ${failed} failed (not marked, try again)` : ''}`, 5000);
     } else {
       // Download / ZIP: can't confirm the phone kept them, so ask before marking.
       const files = [];
@@ -1785,7 +1842,7 @@ async function exportPhotos(mode, ids, how, opts = {}) {
     else if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) {
       folderHandle = null;
       sheet(`<h2>The phone didn't allow saving</h2><p class="small">Android asks permission for each folder an app can write to, and may ask again after a restart. Nothing was marked as saved${done ? ` (except the ${done} photo${done === 1 ? '' : 's'} written before it stopped)` : ''}.</p>
-        <ol class="steps"><li>Tap <b>Choose folder</b>.</li><li>Open <b>Pictures</b> (or Pictures/JunkSort).</li><li>Tap <b>Use this folder</b>, then <b>Allow</b>.</li></ol>
+        <ol class="steps"><li>Tap <b>Choose folder</b>.</li><li>Open <b>Pictures</b>, then <b>Selling</b>.</li><li>Tap <b>Use this folder</b>, then <b>Allow</b>.</li></ol>
         <div class="row"><button data-act="closesheet">Not now</button><button class="primary" data-act="folderpick">Choose folder</button></div>`);
     }
     else toast('Saving photos stopped: ' + (e.message || e) + '. Photos not saved are offered again next time', 5000);
@@ -2260,8 +2317,8 @@ async function handleAction(e, el) {
       }
       case 'copy': {
         const l = (it.listings || {})[listingKey]; const price = $('#ask') && $('#ask').value ? Number($('#ask').value) : it.price;
-        if (el.dataset.what === 'title') return copyText(l.title, 'Title');
-        if (el.dataset.what === 'desc') return copyText(l.description, 'Description');
+        if (el.dataset.what === 'title') return copyText($('#lt') ? $('#lt').value.trim() : l.title, 'Title');
+        if (el.dataset.what === 'desc') return copyText($('#ld') ? $('#ld').value : l.description, 'Description');
         return copyText(`${l.title}\n\n${price ? 'Price: ' + money(price) + '\n\n' : ''}${l.description}`, 'Listing');
       }
       case 'sharephotos': return sharePhotos(it);
@@ -2302,6 +2359,8 @@ async function handleAction(e, el) {
         await patch(it.id, { undo_sale: true }); toast('Sale undone'); return render();
       }
       case 'genlisting': {
+        const ex = (it.listings || {})[el.dataset.k];
+        if (ex && ex.title && !confirm('Replace this title and description with a new one? Your edits will be lost.')) return;
         const r = await api(`/api/items/${it.id}/run`, { method: 'POST', json: { kind: 'listing', platform: el.dataset.k } });
         current = r.item; listingKey = el.dataset.k; watching.set(r.item.id, { num: r.item.num, since: Date.now() });
         toast('Writing listing…'); await refresh(true); schedule(); return render();
@@ -2354,7 +2413,7 @@ async function handleAction(e, el) {
       case 'exportgo': { sheet(null); return exportPhotos('items', (el.dataset.ids || '').split(','), el.dataset.how); } // all photos again (same files are reused, never duplicated)
       case 'folderpick': {
         sheet(null);
-        try { await getPhotoFolder(true); toast('Folder set. Photos will go to Pictures/JunkSort'); } catch (e) { if (e.name !== 'AbortError') toast(e.message); return; }
+        try { await getPhotoFolder(true); toast('Folder set. Photos will go to Pictures/Selling'); } catch (e) { if (e.name !== 'AbortError') toast(e.message); return; }
         if (el.dataset.then === 'resume' && exportPhotos.pending) { const p = exportPhotos.pending; exportPhotos.pending = null; return exportPhotos(p.mode, p.ids, p.how, p.opts); }
         return render();
       }
@@ -2449,6 +2508,7 @@ async function refresh(force) {
     }
     if (watching.size) await checkWatched();
   } catch (e) { return; }
+  autoSavePhotos().catch(() => {});
   const active = document.activeElement;
   const typing = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
   if (!typing && $('#sheet').hidden && !document.querySelector('.viewer') && !cam && !/^#\/(settings|print)/.test(location.hash || '')) render();
