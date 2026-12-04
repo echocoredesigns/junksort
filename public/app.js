@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.3.0-dev';
+const APP_VERSION = '2.4.0-dev';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -466,6 +466,7 @@ function render() {
   const st = h === lastRoute ? viewState() : null;
   lastRoute = h;
   const m = h.match(/^#\/item\/(.+)$/);
+  if (!m) reviewMode = false;
   let r;
   if (m) r = renderItem(m[1]);
   else if (h.startsWith('#/items')) r = renderItems();
@@ -601,32 +602,48 @@ function sellingPhotosToExport() {
   return n;
 }
 
+const SELL_MODE = { ebay: 'eBay', facebook: 'Facebook', both: 'Both' };
+const sellModeOf = (it) => (it && it.sell_mode) || (S && S.settings && S.settings.sellMode) || 'ebay';
+
+// ---------------- Home (2.4): two photo buttons, "Sell on", Ready to Review, the four piles ----------------
 function renderScan() {
   setTab('scan');
   const items = S ? S.items : [];
-  const latest = lastScanned ? items.find((i) => i.id === lastScanned) : null;
   const q = queueCounts();
   const up = new Set(pending.filter((p) => p.create).map((p) => p.itemId)).size;
-  const chip = (n, label, f, cls = '') => (n ? `<a class="chip qchip ${cls}" href="#/items" data-act="gofilter" data-f="${f}"><b>${n}</b> ${label}</a>` : '');
-  const anyQ = up || q.identifying || q.researching || q.review || q.needs || q.failed || q.budget;
+  const n = (f) => items.filter((i) => inFilter(i, f)).length;
+  const mode = (S && S.settings.sellMode) || 'ebay';
   const exp = sellingPhotosToExport();
+  const st = (k, label, f) => (k ? `<a class="chip qchip" href="#/items" data-act="gofilter" data-f="${f}"><b>${k}</b> ${label}</a>` : '');
+  const tile = (f, ic, label) => `<a class="tile" href="#/items" data-act="gofilter" data-f="${f}"><span class="ic">${ic}</span><b>${n(f)}</b><span>${label}</span></a>`;
   view.innerHTML = `
     ${banners()}
-    <button class="scanbtn" data-act="scan"><span class="big">📷</span>SCAN ITEMS</button>
-    <div class="row"><button class="linkbtn" data-act="gallery">from gallery</button><button class="linkbtn" data-act="phonecam">${S && S.settings.camera === 'phone' ? 'batch camera' : 'phone camera app'}</button></div>
-    ${anyQ ? `<div class="chips">
-      ${up ? `<span class="chip qchip"><b>${up}</b> uploading</span>` : ''}
-      ${chip(q.identifying, 'identifying', 'processing')}${chip(q.researching, 'pricing', 'processing')}
-      ${chip(q.review, 'ready to review', 'awaiting', 'on')}${chip(q.needs, 'need photos', 'needs_info')}
-      ${chip(q.failed, 'failed: retry', 'processing', 'warnchip')}${chip(q.budget, 'waiting for budget', 'processing')}
-    </div>` : ''}
-    <div class="row scanlinks">
-      <a class="btn" href="#/progress">📈 Progress</a>
-      ${exp ? `<button class="primary" data-act="exportnew">📁 Export ${exp} selling photo${exp === 1 ? '' : 's'}</button>` : ''}
+    <div class="homebtns">
+      <button class="homebtn" data-act="scan"><span class="big">📷</span>Take Photo</button>
+      <button class="homebtn" data-act="gallery"><span class="big">🖼️</span>From Gallery</button>
     </div>
-    <div id="latest">${latest && !latest.bundle_id ? latestCard(latest) : ''}</div>
-    ${!latest && !pending.length && !items.length ? '<p class="muted">Tap SCAN ITEMS and photograph your things one after another. Decide later, or right away.</p>' : ''}
-  `;
+    <div class="seg"><span class="muted small">Sell on</span>${Object.entries(SELL_MODE).map(([k, v]) => `<button class="segb${mode === k ? ' on' : ''}" data-act="sellmode" data-m="${k}">${v}</button>`).join('')}</div>
+    <button class="primary full reviewbtn" data-act="review"${q.review ? '' : ' disabled'}>▶ Ready to Review (${q.review})</button>
+    <div class="tiles">${tile('sell', '💵', 'Sell')}${tile('kept', '🏠', 'Keep')}${tile('donate', '🎁', 'Donate')}${tile('trash', '🗑️', 'Trash')}</div>
+    ${up || q.identifying || q.researching || q.needs || q.failed || q.budget ? `<div class="chips">
+      ${up ? `<span class="chip qchip"><b>${up}</b> uploading</span>` : ''}${st(q.identifying, 'identifying', 'processing')}${st(q.researching, 'researching', 'processing')}
+      ${st(q.needs, 'need photos', 'needs_info')}${st(q.failed, 'failed: retry', 'processing')}${st(q.budget, 'waiting for budget', 'processing')}</div>` : ''}
+    <div class="row scanlinks"><a class="btn" href="#/progress">📈 Progress</a><button data-act="exportnew"${exp ? '' : ' disabled'}>📁 Export${exp ? ` ${exp}` : ''} photos</button></div>
+    ${!items.length && !pending.length ? '<p class="muted">Tap Take Photo for each item. JunkSort identifies it; then tap Ready to Review to sort.</p>' : ''}`;
+}
+
+// ---------------- Ready to Review: one item after another, oldest first ----------------
+let reviewMode = false;
+const reviewSkip = new Set();
+function reviewQueue() {
+  return (S ? S.items : []).filter((it) => isActive(it) && it.status === 'new' && (it.cat === 'awaiting' || it.cat === 'bundle')
+    && !['queued', 'running', 'budget', 'failed'].includes(it.research_state) && !reviewSkip.has(it.id))
+    .sort((a, b) => a.created_at - b.created_at);
+}
+function nextReview() {
+  const next = reviewQueue()[0];
+  if (!next) { reviewMode = false; reviewSkip.clear(); toast('Nothing left to review', 3000); location.hash = '#/scan'; return; }
+  reviewMode = true; current = null; location.hash = '#/item/' + next.id;
 }
 
 function latestCard(it) {
@@ -721,6 +738,27 @@ function bulkBar() {
   </div></div>`;
 }
 
+// One line for verified Product Research evidence (the owner's own screenshots), when there is any.
+function evidenceOneLine(it) {
+  if (it.source === 'ebay_evidence' && it.ev) return `<div class="small evline">✓ Verified eBay evidence (your Product Research screenshots): <b>${it.ev.low === it.ev.high ? money2c(it.ev.low) : money2c(it.ev.low) + '–' + money2c(it.ev.high)}</b> · ${it.ev.sales} sale${it.ev.sales === 1 ? '' : 's'} <span class="muted">(item price)</span></div>`;
+  const r = latestResult(it);
+  if (r && r.result.level !== 'none') { const o = r.result.observed; return `<div class="small evline">✓ Verified eBay evidence (your Product Research screenshots): <b>${range(o.low, o.high)}</b> · ${o.exact_sales} sale${o.exact_sales === 1 ? '' : 's'} <span class="muted">(item price)</span></div>`; }
+  return '';
+}
+// Shown just above the four sort buttons, so an unchecked or uncertain eBay result is obvious before sorting.
+function qcStatusLine(it, mode) {
+  if (mode === 'facebook' || it.kind === 'bundle' || it.bundle_id) return '';
+  const done = (it.ebay_checks || []).find((c) => c.state === 'done');
+  if (!done) return `<div class="qcout small qc-none">eBay: not checked yet</div>`;
+  const o = QC_OUT[done.outcome] || QC_OUT.uncertain, top = (done.results || [])[0];
+  return `<div class="qcout small qc-${esc(done.outcome)}">eBay: ${o[0]} ${o[1]}${top ? ` · highest displayed ${money2c(top.tot)}` : ''}</div>`;
+}
+function fbLink(it) {
+  const q = (it.user_title || (it.ai_id && it.ai_id.short_name) || it.title || '').replace(/["“”]/g, '').trim();
+  return `<div class="card fb"><a class="btn full" href="https://www.facebook.com/marketplace/search/?query=${encodeURIComponent(q)}" target="_blank" rel="noopener">🔎 Look on Facebook Marketplace</a>
+    <div class="muted small">Manual research: you look; JunkSort saves nothing and shows no Facebook prices.</div></div>`;
+}
+
 async function renderItem(id) {
   setTab('items');
   if (!current || current.id !== id) {
@@ -741,94 +779,96 @@ async function renderItem(id) {
   const canWork = it.has_function !== false;
   const net = mo ? mo.net : it.net;
   const where = it.platform || (mo && mo.platform);
+  const mode = sellModeOf(it);
+  const left = reviewMode ? reviewQueue().filter((x) => x.id !== it.id).length : 0;
 
   view.innerHTML = `
-    <div class="row" style="align-items:center"><a href="#/items" class="linkbtn" style="flex:none">‹ Back</a><div class="right num">${pad(it.num)} ${it.is_test ? '<span class="badge test">TEST</span>' : ''} ${it.archived ? '<span class="badge">ARCHIVED</span>' : ''}</div></div>
+    <div class="row" style="align-items:center">${reviewMode
+      ? `<a href="#/scan" class="linkbtn" style="flex:none">‹ Home</a><div class="muted small" style="flex:1;text-align:center">Reviewing · ${left} more</div><button class="linkbtn" style="flex:none" data-act="skip">Skip ›</button>`
+      : `<a href="#/items" class="linkbtn" style="flex:none">‹ Back</a>`}
+      <div class="right num" style="flex:none">${pad(it.num)} ${it.is_test ? '<span class="badge test">TEST</span>' : ''} ${it.archived ? '<span class="badge">ARCHIVED</span>' : ''}</div></div>
 
     <div class="idhead">
       ${photos.length ? `<img class="hero compact" src="${photoSrc(photos[0].id)}" data-act="view" data-pid="${photos[0].id}" alt="">` : ''}
       <div class="idtext">
-        <div class="big-title" data-act="rename" style="cursor:pointer">${esc(it.title)} <span class="muted small">✏️</span></div>
-        ${idr.brand || idr.model_number ? `<div class="muted small">${esc([idr.brand, idr.model, idr.model_number && ('Model ' + idr.model_number), idr.approx_age].filter(Boolean).join(' · '))}</div>` : ''}
-        ${photos.length > 1 ? `<div class="muted small">${photos.length} photos, all under “Photos” below</div>` : ''}
+        <div class="big-title">${esc(it.title)}</div>
+        ${idr.brand || idr.model || idr.model_number || idr.approx_age ? `<div class="muted small">${esc([idr.brand, idr.model, idr.model_number && ('Model ' + idr.model_number), idr.approx_age].filter(Boolean).join(' · '))}</div>` : ''}
       </div>
     </div>
+    <div class="row smallrow"><button data-act="rename">✏️ Edit identification</button><button data-act="addphoto" data-id="${it.id}">📷 Add photos</button></div>
     ${researchLine(it) ? `<div class="muted small" style="margin-top:4px">${researchLine(it)} ${it.research_state === 'failed' ? `<button class="chip" data-act="run" data-kind="${it.ai_id || lot ? 'research' : 'identify'}">Retry</button>` : ''}</div>` : ''}
-
     ${needs.length && it.needs_info ? `<div class="needs"><b>📸 The AI needs more photos:</b><ul>${needs.map((n) => `<li><b>${esc(n.what)}</b></li>`).join('')}</ul>
       <button class="primary full" data-act="addphoto" data-id="${it.id}">📷 Take these photos</button></div>` : ''}
-
-    ${it.source === 'ebay_evidence' ? evidenceValueBox(it, mo) : ''}
-    ${it.source !== 'ebay_evidence' && (it.low != null || it.high != null || it.verdict) ? `<div class="summary">${verdictBadge(it.verdict, true)}
-      ${it.low != null || it.high != null ? `<div class="sumline"><b>${range(it.low, it.high)}</b>${where ? ` · ${it.chosen_platform ? '' : 'best: '}${esc(where)}` : ''}</div>` : ''}
-      ${net != null ? `<div class="small">≈ <b>${money(net)}</b> to you <span class="muted">(estimate, at the expected sale price${mo && mo.expected != null ? ` ~${money(mo.expected)}` : ''})</span></div>` : ''}
-      ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
-
-    ${ebayLine(it)}
-    ${quickCheckCard(it)}
+    ${evidenceOneLine(it)}
+    ${qcStatusLine(it, mode)}
     ${decideButtons(it)}
     ${doneButtons(it)}
-    ${!lot && !it.bundle_id && (it.bundle_hint || (val && val.sell_mode === 'bundle')) && it.status === 'new' ? '<div class="banner info">💡 Probably worth bundling with similar items (see "Bundle ideas").</div>' : ''}
+
+    ${lot || it.bundle_id ? '' : `<div class="seg"><span class="muted small">Sell on</span>${Object.entries(SELL_MODE).map(([k, v]) => `<button class="segb${mode === k ? ' on' : ''}" data-act="itemmode" data-m="${k}">${v}</button>`).join('')}</div>`}
+    ${mode !== 'facebook' ? quickCheckCard(it) : ''}
+    ${mode !== 'ebay' && !lot ? fbLink(it) : ''}
+
     ${lot ? lotSection(it) : ''}
-
-    ${!lot && !decidedOther && !it.bundle_id ? conditionBlock(it, canWork) : ''}
-    ${!decidedOther && !it.bundle_id ? updateBlock(it) : ''}
-
     ${showListings ? listingSection(it, plan) : ''}
 
-    ${!decidedOther && !it.bundle_id ? `<details data-k="prices">
-      <summary>Prices &amp; marketplaces</summary>
-      ${(it.low != null || it.high != null) ? `<div class="muted small">${it.source === 'ebay_evidence' ? 'Based on your eBay sold evidence (other marketplaces: AI estimates)' : val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)'}</div>
-      <div class="prices">
-        <div><small>Estimated value</small><b>${range(it.low, it.high)}</b></div>
-        <div><small>${it.chosen_platform ? 'Your marketplace' : 'Best marketplace'}</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div>
-        ${mo ? `<div><small>Expected sale price</small><b>${money(mo.expected)}</b></div>
-        <div><small>Suggested asking price</small><b>${money(mo.list_price)}</b></div>
-        <div><small>Quick sale</small><b>${money(mo.quick_sale)}</b></div>
-        <div><small>Lowest offer to accept</small><b>${money(mo.min_offer)}</b></div>
-        <div><small>Est. net (at expected price)</small><b>${money(mo.net)}</b></div>` : ''}
-      </div>` : '<p class="muted small">No price yet.</p>'}
-      ${val && val.comparison ? comparisonCard(it) : (val || (it.identified && !lot) ? `<button class="full" data-act="run" data-kind="research" style="margin:8px 0">📊 Compare marketplaces (one AI request, a few cents)</button>` : '')}
-    </details>` : ''}
-
-    <details data-k="ebay" open>
-      <summary>📈 eBay sold research${ebayCount(it)}</summary>
-      ${ebaySection(it)}
-    </details>
-
-    ${!lot && decidedOther ? `<details data-k="cond"><summary>Condition</summary>${conditionBlock(it, canWork)}</details>` : ''}
-    ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length && ['new', 'ready'].includes(it.status) ? `<details data-k="bundle"><summary>Bundle ideas (${it.suggestions.length})</summary>${suggestSection(it)}</details>` : ''}
-
-    <details data-k="photos">
-      <summary>Photos (${photos.length})</summary>
-      ${photos.length ? `<div class="strip">${photos.map((p, i) => `<div class="thumb${i === 0 ? ' sel' : ''}"><img src="${photoSrc(p.id)}" data-act="${p.own === false ? 'view' : 'photomenu'}" data-pid="${p.id}" data-i="${i}" alt="">${p.from_num ? `<span class="thumbnum">${pad(p.from_num)}</span>` : ''}${p.exported_at ? '<span class="thumbsaved">📁</span>' : ''}</div>`).join('')}</div>` : ''}
-      <div class="stack">
-        <div class="row"><button data-act="addphoto" data-id="${it.id}">📷 Add photos</button><button data-act="addgallery" data-id="${it.id}">🖼️ From gallery</button></div>
-        ${!selling ? `<button class="full" data-act="itemphotos">📁 Save photos to phone</button>` : ''}
-        <button class="full" data-act="exportitem">More ways to save (download, ZIP, save all again)</button>
-        <button class="full" data-act="sharephotos">↗️ Share photos (send to an app, not saved to the folder)</button>
-        <div class="muted small">📁 = already saved to Pictures/JunkSort. Photos stay inside JunkSort unless you save or share them.</div>
-      </div>
-    </details>
-
-    <details data-k="research">
-      <summary>Research &amp; sources</summary>
-      ${researchDetails(it)}
-    </details>
-
     <details data-k="more">
-      <summary>Original price, notes &amp; more</summary>
-      ${!lot ? retailBlock(it) : ''}
-      <label>Storage location (optional)</label><input id="loc" type="text" value="${esc(it.location || '')}" placeholder="e.g. Garage shelf 2">
-      <label>Notes for the AI (optional)</label><textarea id="notes" placeholder="e.g. Has original box, small chip on lid">${esc(it.user_notes || '')}</textarea>
-      <button class="full" data-act="savenotes" style="margin-top:8px">Save</button>
-      <div class="row" style="margin-top:8px">${lot ? '' : '<button data-act="run" data-kind="identify">🔁 Re-identify</button>'}<button data-act="run" data-kind="research">🔎 Research again</button></div>
-      <div class="row" style="margin-top:8px"><button data-act="setstatus" data-st="new">↩️ Undecide</button><button data-act="toggletest">${it.is_test ? 'Unmark test' : 'Mark as test'}</button></div>
-      <button class="full" data-act="archive" style="margin-top:8px">${it.archived ? '↩️ Restore to active' : '🗄️ Archive (hide from lists)'}</button>
-      <p class="muted small">Scanned ${new Date(it.created_at).toLocaleDateString()} · AI cost so far ${money2(it.cost_total)}</p>
-    </details>
-
-    <button class="full deletebtn" data-act="delete">🗑 Delete ${lot ? 'lot' : 'item'} permanently</button>`;
+      <summary>More details</summary>
+      ${it.source === 'ebay_evidence' ? evidenceValueBox(it, mo) : ''}
+      ${it.source !== 'ebay_evidence' && (it.low != null || it.high != null || it.verdict) ? `<div class="summary"><div class="muted small">AI estimate (not marketplace research)</div>${verdictBadge(it.verdict, true)}
+        ${it.low != null || it.high != null ? `<div class="sumline"><b>${range(it.low, it.high)}</b>${where ? ` · ${it.chosen_platform ? '' : 'best: '}${esc(where)}` : ''}</div>` : ''}
+        ${net != null ? `<div class="small">≈ <b>${money(net)}</b> to you <span class="muted">(estimate)</span></div>` : ''}
+        ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
+      ${ebayLine(it)}
+      ${!lot && !it.bundle_id && (it.bundle_hint || (val && val.sell_mode === 'bundle')) && it.status === 'new' ? '<div class="banner info">💡 Probably worth bundling with similar items (see "Bundle ideas").</div>' : ''}
+      ${!lot && !it.bundle_id ? `<details data-k="cond"><summary>Condition</summary>${conditionBlock(it, canWork)}</details>` : ''}
+      ${!decidedOther && !it.bundle_id ? updateBlock(it) : ''}
+      ${!decidedOther && !it.bundle_id ? `<details data-k="prices">
+        <summary>Prices &amp; marketplaces (AI estimates)</summary>
+        ${(it.low != null || it.high != null) ? `<div class="muted small">${it.source === 'ebay_evidence' ? 'Based on your eBay sold evidence (other marketplaces: AI estimates)' : val ? 'Estimate based on online research' : 'Preliminary AI estimate (no online research yet)'}</div>
+        <div class="prices">
+          <div><small>Estimated value</small><b>${range(it.low, it.high)}</b></div>
+          <div><small>${it.chosen_platform ? 'Your marketplace' : 'Best marketplace'}</small><b style="font-size:16px">${esc(it.platform || '—')}</b></div>
+          ${mo ? `<div><small>Expected sale price</small><b>${money(mo.expected)}</b></div>
+          <div><small>Suggested asking price</small><b>${money(mo.list_price)}</b></div>
+          <div><small>Quick sale</small><b>${money(mo.quick_sale)}</b></div>
+          <div><small>Lowest offer to accept</small><b>${money(mo.min_offer)}</b></div>
+          <div><small>Est. net (at expected price)</small><b>${money(mo.net)}</b></div>` : ''}
+        </div>` : '<p class="muted small">No price yet.</p>'}
+        ${val && val.comparison ? comparisonCard(it) : (val || (it.identified && !lot) ? `<button class="full" data-act="run" data-kind="research" style="margin:8px 0">📊 Compare marketplaces (one AI request, a few cents)</button>` : '')}
+      </details>` : ''}
+      <details data-k="ebay">
+        <summary>📈 eBay Product Research screenshots${ebayCount(it)}</summary>
+        ${ebaySection(it)}
+      </details>
+      ${!lot && !it.bundle_id && it.suggestions && it.suggestions.length && ['new', 'ready'].includes(it.status) ? `<details data-k="bundle"><summary>Bundle ideas (${it.suggestions.length})</summary>${suggestSection(it)}</details>` : ''}
+      <details data-k="photos">
+        <summary>Photos (${photos.length})</summary>
+        ${photos.length ? `<div class="strip">${photos.map((p, i) => `<div class="thumb${i === 0 ? ' sel' : ''}"><img src="${photoSrc(p.id)}" data-act="${p.own === false ? 'view' : 'photomenu'}" data-pid="${p.id}" data-i="${i}" alt="">${p.from_num ? `<span class="thumbnum">${pad(p.from_num)}</span>` : ''}${p.exported_at ? '<span class="thumbsaved">📁</span>' : ''}</div>`).join('')}</div>` : ''}
+        <div class="stack">
+          <div class="row"><button data-act="addphoto" data-id="${it.id}">📷 Add photos</button><button data-act="addgallery" data-id="${it.id}">🖼️ From gallery</button></div>
+          ${!selling ? `<button class="full" data-act="itemphotos">📁 Save photos to phone</button>` : ''}
+          <button class="full" data-act="exportitem">More ways to save (download, ZIP, save all again)</button>
+          <button class="full" data-act="sharephotos">↗️ Share photos (send to an app, not saved to the folder)</button>
+          <div class="muted small">📁 = already saved to Pictures/JunkSort. Photos stay inside JunkSort unless you save or share them.</div>
+        </div>
+      </details>
+      <details data-k="research">
+        <summary>Research &amp; sources</summary>
+        ${researchDetails(it)}
+      </details>
+      <details data-k="notes">
+        <summary>Original price, notes &amp; more</summary>
+        ${!lot ? retailBlock(it) : ''}
+        <label>Storage location (optional)</label><input id="loc" type="text" value="${esc(it.location || '')}" placeholder="e.g. Garage shelf 2">
+        <label>Notes for the AI (optional)</label><textarea id="notes" placeholder="e.g. Has original box, small chip on lid">${esc(it.user_notes || '')}</textarea>
+        <button class="full" data-act="savenotes" style="margin-top:8px">Save</button>
+        <div class="row" style="margin-top:8px">${lot ? '' : '<button data-act="run" data-kind="identify">🔁 Re-identify</button>'}<button data-act="run" data-kind="research">🔎 AI price research</button></div>
+        <div class="row" style="margin-top:8px"><button data-act="setstatus" data-st="new">↩️ Undecide</button><button data-act="toggletest">${it.is_test ? 'Unmark test' : 'Mark as test'}</button></div>
+        <button class="full" data-act="archive" style="margin-top:8px">${it.archived ? '↩️ Restore to active' : '🗄️ Archive (hide from lists)'}</button>
+        <p class="muted small">Scanned ${new Date(it.created_at).toLocaleDateString()} · AI cost so far ${money2(it.cost_total)}</p>
+      </details>
+      <button class="full deletebtn" data-act="delete">🗑 Delete ${lot ? 'lot' : 'item'} permanently</button>
+    </details>`;
 }
 
 // Condition comes from the owner and always wins over what the AI guessed from the photos.
@@ -1046,7 +1086,7 @@ function evidenceValueBox(it, mo) {
 // server. JunkSort then saves them with the item in its own Cloudflare database (never to the AI).
 const QC_BOOKMARK = String.raw`javascript:(()=>{try{let P=new URL(location.href).searchParams,item=P.get('jsitem'),check=P.get('jscheck'),back=P.get('jsback')||'';if(!item||!check)return alert('JunkSort: open this eBay search from JunkSort (Research on eBay) first.');if(!/^https:\/\/[\w.-]+\.workers\.dev$/.test(back))return alert('JunkSort: unknown return address.');let n=s=>parseFloat(s.replace(/,/g,'')),seen=new Set(),R=[];document.querySelectorAll('li').forEach(l=>{let a=l.querySelector('a[href*="/itm/"]');if(!a)return;let m=a.href.match(/itm\/(\d{9,15})/);if(!m||seen.has(m[1]))return;let x=l.innerText.replace(/\s+/g,' ').trim(),dm=x.match(/Sold (\w{3} \d{1,2}, \d{4})/);if(x.length>1500||!dm)return;seen.add(m[1]);let t=x.slice(x.indexOf(dm[0])+dm[0].length).split(' Opens in a new window')[0].trim().slice(0,200),p=x.match(/\$([\d,]+\.\d{2})/),s=x.match(/\+\s?\$([\d,]+\.\d{2})/);R.push([m[1],t,dm[1],p?n(p[1]):null,s?n(s[1]):/free (delivery|shipping)/i.test(x)?0:null])});location.href=back+'/'+String.fromCharCode(35)+'/ebay?d='+encodeURIComponent(JSON.stringify({v:2,item,check,q:P.get('_nkw')||'',sop:P.get('_sop')||'',sold:P.get('LH_Sold')=='1',complete:P.get('LH_Complete')=='1',rows:R.slice(0,240)}))}catch(e){alert('JunkSort bookmark error: '+e.message)}})()`;
 const QC_KEY = 'js_qc_pending';
-const QC_OUT = { selling: ['🟢', 'Selling potential'], below: ['🟡', 'Below threshold'], uncertain: ['⚪', 'Uncertain'] };
+const QC_OUT = { selling: ['🟢', 'Selling potential'], below: ['🔴', 'Below threshold'], uncertain: ['🟡', 'Uncertain'] };
 const qcRead = () => { try { return JSON.parse(localStorage.getItem(QC_KEY) || '{}') || {}; } catch { return {}; } };
 const qcWrite = (o) => { try { Object.keys(o).length ? localStorage.setItem(QC_KEY, JSON.stringify(o)) : localStorage.removeItem(QC_KEY); } catch { /* storage unavailable */ } };
 const QCID = /^[A-Za-z0-9-]{8,64}$/;
@@ -1103,21 +1143,22 @@ function quickCheckCard(it) {
   const th = (S && S.settings && S.settings.ebayThreshold) || 30;
   const waiting = qcRead();
   const parked = cks.some((c) => waiting[c.id]) || Object.values(waiting).some((p) => p.item === it.id);
-  let h = `<div class="card qc"><b>🔎 eBay quick check</b> <span class="muted small">worth selling at $${th}+ (item + shipping)?</span>`;
+  let h = `<div class="card qc">`;
   if (done) {
-    const o = QC_OUT[done.outcome] || QC_OUT.uncertain;
-    h += `<div class="sumline" style="margin-top:6px"><b>${o[0]} ${o[1]}</b></div>
-      <div class="small">${esc(done.reason || '')}</div>
-      <div class="muted small">Search: ${esc(done.query)} · ${done.read_count} sold result(s) read, ${done.matched_count} matching · threshold $${done.threshold} · ${new Date(done.imported_at).toLocaleString()}</div>
-      ${(done.results || []).map(qcRow).join('')}`;
-  }
+    const o = QC_OUT[done.outcome] || QC_OUT.uncertain, top = (done.results || [])[0];
+    h += `<div class="qcout qc-${esc(done.outcome)}">${o[0]} ${o[1]}</div>
+      ${top ? `<div class="small">Highest displayed sold total <b>${money2c(top.tot)}</b> (item + shipping) · ${done.matched_count} matching</div>` : ''}
+      <div class="muted small">${esc(done.reason || '')}</div>
+      <div class="small">Threshold $${done.threshold} <button class="chip" data-act="qcth">change</button>${th !== done.threshold ? ` <span class="muted">now $${th}: tap Research on eBay to re-check</span>` : ''}</div>
+      ${(done.results || []).length ? `<details><summary class="small">Matching sales shown on eBay (${done.matched_count})</summary>
+        <div class="muted small">Displayed sold totals from eBay's results page, not verified transaction prices. Search: ${esc(done.query)} · ${new Date(done.imported_at).toLocaleDateString()}</div>
+        ${(done.results || []).map(qcRow).join('')}</details>` : ''}`;
+  } else h += `<div class="qcout">eBay: not checked yet</div><div class="small">Threshold $${th} <button class="chip" data-act="qcth">change</button></div>`;
   if (parked) h += `<div class="banner info small">eBay results are waiting on this phone and will be saved when JunkSort can reach your database.</div>`;
-  else if (last && last.state === 'open') h += `<div class="banner info small">Waiting for eBay results. On the eBay page, tap the address bar, type <b>JSR</b> and tap the bookmark. <button class="chip" data-act="qcdel" data-cid="${last.id}">Cancel</button></div>`;
-  h += `<label>Search eBay for</label><input id="qckw" type="text" value="${esc(last ? last.query : defaultKeywords(it))}" placeholder='e.g. "wonder woman" "weather wizard"'>
-    <div class="muted small">Put exact phrases in "quotes". Every phrase must be in the eBay title.</div>
+  else if (last && last.state === 'open') h += `<div class="banner info small">Waiting for eBay results: in Chrome, tap the address bar, type <b>j</b>, tap <b>JSR</b>. <button class="chip" data-act="qcdel" data-cid="${last.id}">Cancel</button></div>`;
+  h += `<input id="qckw" type="text" value="${esc(last ? last.query : defaultKeywords(it))}" placeholder='"exact phrase" "another phrase"' style="margin-top:8px">
     <button class="primary full" data-act="qcopen" style="margin-top:8px">🔎 Research on eBay</button>
-    <div class="muted small">Opens eBay's Sold results in Chrome, sorted by price + shipping, highest first. Results you send back with the JSR bookmark are saved with this item in your private JunkSort database (Cloudflare) and in backups. They are never sent to the AI and never change this item's value or your eBay sold evidence. First time? Set up the bookmark in Settings.</div>
-    </div>`;
+    <div class="muted small">Put exact phrases in "quotes". Results are saved with this item; never sent to the AI.</div></div>`;
   return h;
 }
 
@@ -1324,10 +1365,10 @@ function renderSettings() {
     </div>
     <div class="card">
       <b>Scanning</b>
-      <label>Scan button opens</label>
+      <label>Take Photo opens</label>
       <select id="s_cam">
-        <option value="batch"${s.camera !== 'phone' ? ' selected' : ''}>JunkSort batch camera (shoot many items in a row)</option>
-        <option value="phone"${s.camera === 'phone' ? ' selected' : ''}>Phone's camera app (one photo at a time)</option>
+        <option value="phone"${s.camera !== 'batch' ? ' selected' : ''}>Phone's camera app (default)</option>
+        <option value="batch"${s.camera === 'batch' ? ' selected' : ''}>JunkSort batch camera (shoot many items in a row)</option>
       </select>
     </div>
     <div class="card">
@@ -1337,7 +1378,7 @@ function renderSettings() {
         <option value="best"${s.idQuality === 'best' ? ' selected' : ''}>Best (about 1¢ per item)</option>
         <option value="economy"${s.idQuality === 'economy' ? ' selected' : ''}>Economy (cheaper, less accurate)</option>
       </select>
-      <label><input id="s_auto" type="checkbox"${s.autoResearch ? ' checked' : ''}> Automatically research online when an item may be worth ${money(s.minNet * 0.75)}+, may be collectible, or is uncertain</label>
+      <label><input id="s_auto" type="checkbox"${s.autoResearch ? ' checked' : ''}> Automatic AI price research (costs a few cents per item; off by default). Identification always runs.</label>
     </div>
     <div class="card">
       <b>eBay quick check</b>
@@ -1502,6 +1543,7 @@ function deleteWarning(list) {
 
 function afterDecision(msg) {
   toast(msg);
+  if (reviewMode) return nextReview(); // Ready to Review: straight on to the next item
   render(); // stay where you are; "‹ Back" returns to the list
 }
 
@@ -2034,7 +2076,10 @@ async function handleAction(e, el) {
   const it = current;
   {
     switch (act) {
-      case 'scan': return (S && S.settings.camera === 'phone') ? openCamera(null, false) : openBatchCamera();
+      case 'sellmode': { const r = await api('/api/settings', { method: 'PUT', json: { sellMode: el.dataset.m } }); S.settings = r.settings; return render(); }
+      case 'review': reviewSkip.clear(); return nextReview();
+      case 'skip': if (current) reviewSkip.add(current.id); return nextReview();
+      case 'scan': return (S && S.settings.camera === 'batch') ? openBatchCamera() : openCamera(null, false); // phone camera unless batch chosen in Settings
       case 'gallery': return openCamera(null, true);
       case 'addphoto': return openCamera(id, false);
       case 'addgallery': return openCamera(id, true);
@@ -2158,6 +2203,13 @@ async function handleAction(e, el) {
         return;
       }
       case 'qcopen': return qcOpen(it);
+      case 'qcth': {
+        const v = prompt('Worth selling at ($, item + shipping):', String((S.settings && S.settings.ebayThreshold) || 30));
+        if (v == null) return;
+        if (!(Number(v) > 0)) return toast('Enter an amount above $0');
+        const r = await api('/api/settings', { method: 'PUT', json: { ebayThreshold: v } }); S.settings = r.settings; toast('Threshold saved'); return render();
+      }
+      case 'itemmode': await patch(it.id, { sell_mode: el.dataset.m }); return render();
       case 'qcdel': {
         try { const r = await api('/api/ebay-check/' + encodeURIComponent(el.dataset.cid), { method: 'DELETE' }); if (r.item) current = r.item; } catch (e) { toast(e.message); }
         return render();
