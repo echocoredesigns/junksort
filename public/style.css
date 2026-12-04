@@ -241,3 +241,12 @@ button:active { transform: scale(.97); }
 .qcout.qc-uncertain { background: var(--yellowbg); color: var(--yellow); }
 .qcout.small { font-size: 15px; font-weight: 700; margin: 8px 0 4px; }
 .qcout.qc-none { background: transparent; border: 1px dashed var(--muted); color: var(--muted); }
+
+/* 3.0 listing card */
+.lcard .seg { margin-top: 0; }
+.lcard .lhead { justify-content: space-between; align-items: baseline; margin-top: 8px; }
+.lcard .lhead label { margin: 0; }
+.lcard textarea.ltitle { font-weight: 600; min-height: 0; resize: none; }
+.lcard textarea.ldesc { min-height: 160px; }
+.lcard textarea { width: 100%; box-sizing: border-box; margin: 4px 0 6px; line-height: 1.4; }
+#ltn.over { color: var(--red); font-weight: 700; }
