@@ -2,7 +2,9 @@
 // The schema is created/upgraded automatically on first request, so there is
 // no separate "run migrations" step for the owner to perform.
 
-export const SCHEMA_VERSION = 4;
+import { migrateV5 } from './quickcheck.js';
+
+export const SCHEMA_VERSION = 5;
 
 const MIGRATIONS = {
   1: [
@@ -216,6 +218,7 @@ async function runMigrations(env) {
     if (next === 2) { await migrateV2(env); current = 2; continue; }
     if (next === 3) { await migrateV3(env); current = 3; continue; }
     if (next === 4) { await migrateV4(env); current = 4; continue; }
+    if (next === 5) { await migrateV5(env); current = 5; continue; }
     const stmts = MIGRATIONS[next].map((s) => env.DB.prepare(s));
     stmts.push(env.DB.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).bind(String(next)));
     await env.DB.batch(stmts);
@@ -250,7 +253,8 @@ export const DEFAULT_SETTINGS = {
   dropEveryDays: 7,
   dropPercent: 15,
   giveUpDays: 21,
-  testMode: false
+  testMode: false,
+  ebayThreshold: 30           // eBay quick check: one matching sale at/above this (item + shipping) = worth selling
 };
 
 export async function getSettings(env) {
@@ -285,6 +289,7 @@ export async function saveSettings(env, patch) {
     clean.markets = m;
   }
   if ('testMode' in patch) clean.testMode = !!patch.testMode;
+  if ('ebayThreshold' in patch) clean.ebayThreshold = num(patch.ebayThreshold, 1, 100000, cur.ebayThreshold);
   if ('giveUpDays' in patch) clean.giveUpDays = num(patch.giveUpDays, 3, 365, cur.giveUpDays);
   await setMeta(env, 'settings', JSON.stringify(clean));
   return clean;
