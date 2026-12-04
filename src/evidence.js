@@ -215,7 +215,8 @@ export async function evidenceCleanup(env, ids) {
   for (let i = 0; i < results.length; i += 500) await env.PHOTOS.delete(results.slice(i, i + 500).map((r) => r.r2_key));
   return [
     env.DB.prepare(`DELETE FROM evidence WHERE item_id IN (${qs})`).bind(...ids),
-    env.DB.prepare(`DELETE FROM research_sessions WHERE item_id IN (${qs})`).bind(...ids)
+    env.DB.prepare(`DELETE FROM research_sessions WHERE item_id IN (${qs})`).bind(...ids),
+    env.DB.prepare(`DELETE FROM ebay_checks WHERE item_id IN (${qs})`).bind(...ids) // eBay quick checks (2.3)
   ];
 }
 

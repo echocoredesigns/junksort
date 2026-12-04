@@ -4,6 +4,7 @@ import { login, checkToken, checkPhotoSig, checkEvidenceSig } from './auth.js';
 import { sessionsFor, evidenceCleanup } from './evidence.js';
 import { enqueue, processJobs, maybeKick, budgetStatus, refreshBudget, updateSummary, setResearchState, bundleMembers, allListings, mainOption, cancelResale, effectiveValuation } from './jobs.js';
 import { MARKETS, marketKey } from './markets.js';
+import { checksFor, createCheck, importCheck, deleteCheck, importChecksFromBackup } from './quickcheck.js';
 
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 const LIST_COLS = `id, num, status, research_state, research_error, needs_info, created_at, updated_at, listed_at,
@@ -104,7 +105,8 @@ async function fullItem(env, itemId) {
     user_title: it.user_title, user_notes: it.user_notes, works: it.works,
     decided_at: it.decided_at, sold_at: it.sold_at, done_at: it.done_at, archived_at: it.archived_at, cost_total: it.cost_total,
     needs_info: !!it.needs_info, photo_list: photos, jobs, members, suggestions, bundle,
-    research_sessions: await sessionsFor(env, itemId)
+    research_sessions: await sessionsFor(env, itemId),
+    ebay_checks: await checksFor(env, itemId)
   };
 }
 
@@ -582,7 +584,7 @@ async function resetStep(env) {
     // Same for research screenshots/sessions left without an item.
     const { results: evOrph } = await env.DB.prepare(`SELECT r2_key FROM evidence LIMIT 500`).all();
     if (evOrph.length) await env.PHOTOS.delete(evOrph.map((p) => p.r2_key));
-    await env.DB.batch([env.DB.prepare(`DELETE FROM evidence`), env.DB.prepare(`DELETE FROM research_sessions`)]);
+    await env.DB.batch([env.DB.prepare(`DELETE FROM evidence`), env.DB.prepare(`DELETE FROM research_sessions`), env.DB.prepare(`DELETE FROM ebay_checks`)]);
     await setMeta(env, 'reset_state', '');
     await setMeta(env, 'needs_summary_refresh', '');
     await refreshBudget(env);
@@ -721,7 +723,8 @@ async function importBackup(env, body) {
     if (q.meta && q.meta.changes) { sessions++; touchedItems.add(r.item_id); }
   }
   for (const id of touchedItems) await updateSummary(env, id);
-  return json({ ok: true, added, updated, skipped, sessions });
+  const checks = await importChecksFromBackup(env, body.ebay_checks); // eBay quick checks (2.3+ backups)
+  return json({ ok: true, added, updated, skipped, sessions, checks });
 }
 
 // Exported in pages so each request stays small (Cloudflare free plan CPU limit).
@@ -733,17 +736,18 @@ async function exportPage(env, offset) {
     const { results } = await env.DB.prepare(`SELECT id, item_id, pos, bytes, created_at FROM photos WHERE item_id IN (${ids.map(() => '?').join(',')}) ORDER BY item_id, pos`).bind(...ids).all();
     photos = results;
   }
-  let research_sessions = [], evidence = [];
+  let research_sessions = [], evidence = [], ebay_checks = [];
   if (ids.length) {
     const qs = ids.map(() => '?').join(',');
     research_sessions = (await env.DB.prepare(`SELECT * FROM research_sessions WHERE item_id IN (${qs})`).bind(...ids).all()).results;
+    ebay_checks = (await env.DB.prepare(`SELECT * FROM ebay_checks WHERE item_id IN (${qs})`).bind(...ids).all()).results;
     evidence = (await env.DB.prepare(`SELECT id, item_id, session_id, pos, bytes, created_at FROM evidence WHERE item_id IN (${qs}) ORDER BY session_id, pos`).bind(...ids).all()).results;
   }
   const total = await env.DB.prepare(`SELECT COUNT(*) AS n FROM items`).first();
   return json({
     app: 'JunkSort', schema_version: SCHEMA_VERSION, exported_at: new Date().toISOString(),
     settings: offset === 0 ? await getSettings(env) : undefined,
-    items, photos, research_sessions, evidence, total: total.n, next: offset + items.length < total.n ? offset + items.length : null
+    items, photos, research_sessions, evidence, ebay_checks, total: total.n, next: offset + items.length < total.n ? offset + items.length : null
   });
 }
 
@@ -944,6 +948,31 @@ async function api(request, env, ctx, url) {
 
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/photos\/([A-Za-z0-9-]+)$/);
   if (m && method === 'PUT') return uploadPhoto(env, ctx, request, m[1], m[2], url, origin);
+
+  // ----- eBay quick check (2.3): results the owner sends back with the Chrome bookmark -----
+  m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/ebay-check$/);
+  if (m && method === 'POST') {
+    const r = await createCheck(env, m[1], await request.json().catch(() => ({})));
+    if (r.error) return err(r.error, r.status);
+    await touch(env, m[1]);
+    return json({ ok: true, item: await fullItem(env, m[1]) });
+  }
+  m = path.match(/^\/api\/ebay-check\/([A-Za-z0-9-]+)\/import$/);
+  if (m && method === 'POST') {
+    if (await getMeta(env, 'reset_state')) return err('Inventory reset in progress. Try again in a moment.', 409);
+    const body = await request.json().catch(() => null);
+    const r = await importCheck(env, m[1], body, (await getSettings(env)).ebayThreshold || 30);
+    if (r.error) return err(r.error, r.status);
+    await touch(env, body.item);
+    return json({ ...r, item: await fullItem(env, body.item) });
+  }
+  m = path.match(/^\/api\/ebay-check\/([A-Za-z0-9-]+)$/);
+  if (m && method === 'DELETE') {
+    const itemId = await deleteCheck(env, m[1]);
+    if (!itemId) return json({ ok: true });
+    await touch(env, itemId);
+    return json({ ok: true, item: await fullItem(env, itemId) });
+  }
 
   // ----- eBay Product Research evidence -----
   m = path.match(/^\/api\/items\/([A-Za-z0-9-]+)\/research$/);
