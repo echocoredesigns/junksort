@@ -1,7 +1,7 @@
 /* JunkSort phone app. Snap it. Price it. Sort it. Sell it or get rid of it. */
 'use strict';
 
-const APP_VERSION = '2.2.2';
+const APP_VERSION = '2.3.0-dev';
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -458,7 +458,9 @@ function restoreView(st) {
   markBusyButtons();
 }
 function render() {
+  takeEbayHash(); // eBay quick check results coming back from the Chrome bookmark
   if (!token) return renderLogin();
+  if (Object.keys(qcRead()).length && !qcBusy) flushEbay();
   $('#tabs').hidden = false;
   const h = location.hash || '#/scan';
   const st = h === lastRoute ? viewState() : null;
@@ -763,6 +765,7 @@ async function renderItem(id) {
       ${val && val.explanation ? `<div class="muted small">${esc(val.explanation)}</div>` : (idr.summary ? `<div class="muted small">${esc(idr.summary)}</div>` : '')}</div>` : ''}
 
     ${ebayLine(it)}
+    ${quickCheckCard(it)}
     ${decideButtons(it)}
     ${doneButtons(it)}
     ${!lot && !it.bundle_id && (it.bundle_hint || (val && val.sell_mode === 'bundle')) && it.status === 'new' ? '<div class="banner info">💡 Probably worth bundling with similar items (see "Bundle ideas").</div>' : ''}
@@ -1036,6 +1039,104 @@ function evidenceValueBox(it, mo) {
     ${evCaveats(it).map((t) => `<div class="muted small">⚠️ ${t}</div>`).join('')}
     ${o.low != null || o.high != null ? `<div class="muted small">Original AI estimate: ${range(o.low, o.high)}${o.platform ? ' · ' + esc(o.platform) : ''} <i>(replaced by the sold evidence)</i></div>` : ''}</div>`;
 }
+// ---------------- eBay quick check (2.3) ----------------
+// "Research on eBay" opens an eBay SOLD search in Chrome, tagged with this item and a check ID.
+// On eBay the owner taps the JunkSort Chrome bookmark; it reads the results on his screen and
+// opens JunkSort again with them in the address fragment (#…), which browsers never send to a
+// server. JunkSort then saves them with the item in its own Cloudflare database (never to the AI).
+const QC_BOOKMARK = String.raw`javascript:(()=>{try{let P=new URL(location.href).searchParams,item=P.get('jsitem'),check=P.get('jscheck'),back=P.get('jsback')||'';if(!item||!check)return alert('JunkSort: open this eBay search from JunkSort (Research on eBay) first.');if(!/^https:\/\/[\w.-]+\.workers\.dev$/.test(back))return alert('JunkSort: unknown return address.');let n=s=>parseFloat(s.replace(/,/g,'')),seen=new Set(),R=[];document.querySelectorAll('li').forEach(l=>{let a=l.querySelector('a[href*="/itm/"]');if(!a)return;let m=a.href.match(/itm\/(\d{9,15})/);if(!m||seen.has(m[1]))return;let x=l.innerText.replace(/\s+/g,' ').trim(),dm=x.match(/Sold (\w{3} \d{1,2}, \d{4})/);if(x.length>1500||!dm)return;seen.add(m[1]);let t=x.slice(x.indexOf(dm[0])+dm[0].length).split(' Opens in a new window')[0].trim().slice(0,200),p=x.match(/\$([\d,]+\.\d{2})/),s=x.match(/\+\s?\$([\d,]+\.\d{2})/);R.push([m[1],t,dm[1],p?n(p[1]):null,s?n(s[1]):/free (delivery|shipping)/i.test(x)?0:null])});location.href=back+'/'+String.fromCharCode(35)+'/ebay?d='+encodeURIComponent(JSON.stringify({v:2,item,check,q:P.get('_nkw')||'',sop:P.get('_sop')||'',sold:P.get('LH_Sold')=='1',complete:P.get('LH_Complete')=='1',rows:R.slice(0,240)}))}catch(e){alert('JunkSort bookmark error: '+e.message)}})()`;
+const QC_KEY = 'js_qc_pending';
+const QC_OUT = { selling: ['🟢', 'Selling potential'], below: ['🟡', 'Below threshold'], uncertain: ['⚪', 'Uncertain'] };
+const qcRead = () => { try { return JSON.parse(localStorage.getItem(QC_KEY) || '{}') || {}; } catch { return {}; } };
+const qcWrite = (o) => { try { Object.keys(o).length ? localStorage.setItem(QC_KEY, JSON.stringify(o)) : localStorage.removeItem(QC_KEY); } catch { /* storage unavailable */ } };
+const QCID = /^[A-Za-z0-9-]{8,64}$/;
+
+// Called before routing: takes eBay results out of the address so they are never shown,
+// bookmarked or sent anywhere by accident, and parks them on this phone until saved.
+function takeEbayHash() {
+  const h = location.hash || '';
+  if (!h.startsWith('#/ebay?d=')) return false;
+  let p = null;
+  try { p = JSON.parse(decodeURIComponent(h.slice(9))); } catch { p = null; }
+  const ok = p && p.v === 2 && QCID.test(p.item || '') && QCID.test(p.check || '') && Array.isArray(p.rows);
+  history.replaceState(null, '', ok ? '#/item/' + p.item : '#/items');
+  if (!ok) { setTimeout(() => toast('These eBay results could not be read. Copy the bookmark again (Settings → eBay quick check).', 9000), 300); return true; }
+  const all = qcRead(); all[p.check] = { ...p, at: Date.now() }; qcWrite(all);
+  return true;
+}
+
+let qcBusy = false;
+async function flushEbay() {
+  if (qcBusy || !token) return;
+  const all = qcRead(); const ids = Object.keys(all);
+  if (!ids.length) return;
+  qcBusy = true;
+  try {
+    for (const cid of ids) {
+      const p = all[cid];
+      let r, data;
+      try {
+        r = await fetch(`/api/ebay-check/${encodeURIComponent(cid)}/import`, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
+        data = await r.json().catch(() => ({}));
+      } catch { toast('eBay results are saved on this phone and will be sent when you are online.', 6000); break; }
+      if (r.status === 401) break; // after unlocking again
+      if (r.status >= 500) { toast('Could not save the eBay results yet. JunkSort will try again.', 6000); break; }
+      const cur = qcRead(); delete cur[cid]; qcWrite(cur);
+      if (!r.ok) { toast(data.error || 'eBay results not saved', 9000); continue; }
+      if (current && data.item && current.id === data.item.id) current = data.item;
+      if (data.duplicate) toast('These eBay results were already saved.');
+      else { const o = QC_OUT[data.outcome] || ['', '']; toast(`eBay check saved: ${o[0]} ${o[1]}`, 5000); }
+    }
+  } finally { qcBusy = false; }
+  if ((location.hash || '').startsWith('#/item/')) render();
+}
+
+function qcRow(r) {
+  const ship = r.s == null ? 'shipping not shown' : r.s === 0 ? 'free shipping' : '+' + money2c(r.s) + ' shipping';
+  return `<div class="ev small"><b>${money2c(r.p)}</b> ${ship} · <b>${money2c(r.tot)} total</b>${r.d ? ' · sold ' + esc(r.d) : ''}<br>
+    <a href="https://www.ebay.com/itm/${esc(r.id)}" target="_blank" rel="noopener">${esc(r.t)}</a></div>`;
+}
+
+function quickCheckCard(it) {
+  if (it.kind === 'bundle') return '';
+  const cks = it.ebay_checks || [], last = cks[0] || null, done = cks.find((c) => c.state === 'done') || null;
+  const th = (S && S.settings && S.settings.ebayThreshold) || 30;
+  const waiting = qcRead();
+  const parked = cks.some((c) => waiting[c.id]) || Object.values(waiting).some((p) => p.item === it.id);
+  let h = `<div class="card qc"><b>🔎 eBay quick check</b> <span class="muted small">worth selling at $${th}+ (item + shipping)?</span>`;
+  if (done) {
+    const o = QC_OUT[done.outcome] || QC_OUT.uncertain;
+    h += `<div class="sumline" style="margin-top:6px"><b>${o[0]} ${o[1]}</b></div>
+      <div class="small">${esc(done.reason || '')}</div>
+      <div class="muted small">Search: ${esc(done.query)} · ${done.read_count} sold result(s) read, ${done.matched_count} matching · threshold $${done.threshold} · ${new Date(done.imported_at).toLocaleString()}</div>
+      ${(done.results || []).map(qcRow).join('')}`;
+  }
+  if (parked) h += `<div class="banner info small">eBay results are waiting on this phone and will be saved when JunkSort can reach your database.</div>`;
+  else if (last && last.state === 'open') h += `<div class="banner info small">Waiting for eBay results. On the eBay page, tap the address bar, type <b>JSR</b> and tap the bookmark. <button class="chip" data-act="qcdel" data-cid="${last.id}">Cancel</button></div>`;
+  h += `<label>Search eBay for</label><input id="qckw" type="text" value="${esc(last ? last.query : defaultKeywords(it))}" placeholder='e.g. "wonder woman" "weather wizard"'>
+    <div class="muted small">Put exact phrases in "quotes". Every phrase must be in the eBay title.</div>
+    <button class="primary full" data-act="qcopen" style="margin-top:8px">🔎 Research on eBay</button>
+    <div class="muted small">Opens eBay's Sold results in Chrome, sorted by price + shipping, highest first. Results you send back with the JSR bookmark are saved with this item in your private JunkSort database (Cloudflare) and in backups. They are never sent to the AI and never change this item's value or your eBay sold evidence. First time? Set up the bookmark in Settings.</div>
+    </div>`;
+  return h;
+}
+
+function qcOpen(it) {
+  const q = ($('#qckw') && $('#qckw').value || '').trim();
+  if (!q) return toast('Enter what to search for first');
+  const cid = uuid();
+  const url = 'https://www.ebay.com/sch/i.html?' + new URLSearchParams({ _nkw: q, LH_Sold: '1', LH_Complete: '1', _sop: '16', jsitem: it.id, jscheck: cid, jsback: location.origin });
+  // In the installed app, links open in a mini browser without an address bar (no bookmarks).
+  // On Android, ask for the full Chrome app instead, where the bookmark can run.
+  const standalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
+  if (standalone && /Android/i.test(navigator.userAgent)) {
+    location.href = 'intent://' + url.slice('https://'.length) + '#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=' + encodeURIComponent(url) + ';end';
+  } else window.open(url, '_blank', 'noopener');
+  return api(`/api/items/${it.id}/ebay-check`, { method: 'POST', json: { id: cid, query: q, url } })
+    .then((r) => { current = r.item; render(); })
+    .catch(() => { /* still works: the check is registered when the results come back */ });
+}
+
 function ebayLine(it) {
   if (it.source === 'ebay_evidence') return ''; // shown in the value box instead
   const r = latestResult(it);
@@ -1237,6 +1338,13 @@ function renderSettings() {
         <option value="economy"${s.idQuality === 'economy' ? ' selected' : ''}>Economy (cheaper, less accurate)</option>
       </select>
       <label><input id="s_auto" type="checkbox"${s.autoResearch ? ' checked' : ''}> Automatically research online when an item may be worth ${money(s.minNet * 0.75)}+, may be collectible, or is uncertain</label>
+    </div>
+    <div class="card">
+      <b>eBay quick check</b>
+      <label>Worth selling at (item + shipping, $)</label><input id="s_ebth" type="number" inputmode="decimal" value="${s.ebayThreshold || 30}">
+      <div class="muted small">One matching eBay sold result at or above this amount = selling potential.</div>
+      <div class="small" style="margin-top:8px"><b>One-time bookmark setup (Chrome):</b> 1. Tap <b>Copy bookmark code</b>. 2. In Chrome, bookmark any page, then edit that bookmark: name it <b>JSR</b> and replace its URL with the copied code. On an eBay search opened with <b>Research on eBay</b>, tap the address bar, type <b>JSR</b> and tap the bookmark.</div>
+      <button class="full" data-act="copybm" style="margin-top:8px">📋 Copy bookmark code</button>
     </div>
     <div class="card">
       <b>Price drops for unsold items</b>
@@ -1772,12 +1880,13 @@ async function backup() {
   const out = $('#bk');
   try {
     out.textContent = 'Collecting inventory…';
-    let offset = 0, items = [], photos = [], settings = null, exported_at = null, schema_version = null, sessions = [], evidence = [];
+    let offset = 0, items = [], photos = [], settings = null, exported_at = null, schema_version = null, sessions = [], evidence = [], checks = [];
     while (offset != null) {
       const page = await api('/api/export?offset=' + offset);
       if (page.settings) { settings = page.settings; exported_at = page.exported_at; schema_version = page.schema_version; }
       items = items.concat(page.items); photos = photos.concat(page.photos);
       sessions = sessions.concat(page.research_sessions || []); evidence = evidence.concat(page.evidence || []);
+      checks = checks.concat(page.ebay_checks || []);
       offset = page.next;
     }
     const parse = (v) => (typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return null; } })() : v);
@@ -1817,7 +1926,7 @@ async function backup() {
       if (!ok) missing.push({ ...e, evidence: true });
     }
     for (const x of sessions) x.result = typeof x.result === 'string' ? (() => { try { return JSON.parse(x.result); } catch { return null; } })() : x.result;
-    await zw.add('inventory.json', JSON.stringify({ app: 'JunkSort', schema_version, exported_at, settings, items, photos, research_sessions: sessions, evidence, missing_photos: missing.map((m) => m.id) }, null, 1));
+    await zw.add('inventory.json', JSON.stringify({ app: 'JunkSort', schema_version, exported_at, settings, items, photos, research_sessions: sessions, evidence, ebay_checks: checks.map((c) => ({ ...c, results: typeof c.results === 'string' ? (() => { try { return JSON.parse(c.results); } catch { return null; } })() : c.results })), missing_photos: missing.map((m) => m.id) }, null, 1));
     await zw.add('inventory.csv', csvRows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n'));
     if (missing.length) await zw.add('MISSING-PHOTOS.txt', `This backup is INCOMPLETE: ${missing.length} photo(s) could not be downloaded.\r\n` + missing.map((m) => m.id).join('\r\n'));
     const blob = zw.finish();
@@ -1873,6 +1982,8 @@ async function restore(file) {
     // Research sessions (2.2+ backups) before their screenshots.
     const ses = data.research_sessions || [];
     for (let i = 0; i < ses.length; i += 100) await api('/api/import', { method: 'POST', json: { items: [], research_sessions: ses.slice(i, i + 100) } });
+    const qcs = data.ebay_checks || []; // eBay quick checks (2.3+ backups)
+    for (let i = 0; i < qcs.length; i += 200) await api('/api/import', { method: 'POST', json: { items: [], ebay_checks: qcs.slice(i, i + 200) } });
     const list = [];
     for (const e of entries) {
       const m = e.name.match(/^photos\/([^/]+)\/(\d+)_([^/]+)\.jpg$/i);
@@ -2046,6 +2157,11 @@ async function handleAction(e, el) {
         catch (e) { toast(e.message); }
         return;
       }
+      case 'qcopen': return qcOpen(it);
+      case 'qcdel': {
+        try { const r = await api('/api/ebay-check/' + encodeURIComponent(el.dataset.cid), { method: 'DELETE' }); if (r.item) current = r.item; } catch (e) { toast(e.message); }
+        return render();
+      }
       case 'ebaykw': { const inp = $('#ebkw'); if (inp) { inp.value = el.dataset.kw; inp.focus(); } return toast('Keywords updated. Tap "Open eBay Product Research".'); }
       case 'evadd': evTarget = el.dataset.sid; $('#evInput').value = ''; return $('#evInput').click();
       case 'evanalyze': {
@@ -2214,10 +2330,11 @@ async function handleAction(e, el) {
           budget: v('#s_budget'), zip: v('#s_zip'), city: v('#s_city'), region: v('#s_region'), minNet: v('#s_min'),
           marketPref: v('#s_mpref'), camera: v('#s_cam'), freeShipping: $('#s_free').checked, markets: Object.fromEntries([...document.querySelectorAll('.s_mkt')].map((c) => [c.value, c.checked])),
           idQuality: v('#s_q'), autoResearch: $('#s_auto').checked, priceDrops: $('#s_drops').checked, dropEveryDays: v('#s_every'),
-          dropPercent: v('#s_pct'), giveUpDays: v('#s_give'), testMode: $('#s_test').checked
+          dropPercent: v('#s_pct'), giveUpDays: v('#s_give'), testMode: $('#s_test').checked, ebayThreshold: v('#s_ebth')
         } });
         S.settings = r.settings; toast('Settings saved'); await refresh('full'); return renderSettings();
       }
+      case 'copybm': return copyText(QC_BOOKMARK, 'Bookmark code');
       case 'backup': return backup();
       case 'retryrestore': {
         const out = $('#bk'); const res = await uploadRestorePhotos(restoreFailed, out);
