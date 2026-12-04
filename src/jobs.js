@@ -16,7 +16,7 @@
 // D1 runs each statement atomically, so two runners can't both use the same money.
 import { getSettings, monthKey, parseJSON, uid, getMeta, setMeta } from './db.js';
 import {
-  maxCost, buildIdentifyRequest, buildResearchRequest, buildListingRequest,
+  maxCost, buildIdentifyRequest, buildResearchRequest, buildListingRequest, fitTitle, TITLE_MAX,
   openai, outputJSON, costFromResponse, cleanValuation
 } from './ai.js';
 import { signedPhotoUrl } from './auth.js';
@@ -340,8 +340,6 @@ function listingWarnings(item) {
     if (id.id_confidence === 'low') w.push('Identification is uncertain: double-check the brand and model.');
     if (item.needs_info) w.push('The AI asked for more photos that have not been taken yet.');
   }
-  if (!val) w.push('Price is a preliminary AI estimate (no online research).');
-  else if (item.ai_val_rev != null && item.ai_val_rev < item.edit_rev) w.push('Price research is older than your latest changes.');
   return w;
 }
 
@@ -363,8 +361,8 @@ async function applyListing(env, job, item, data) {
   if (cur && cur.rev != null && job.edit_rev < cur.rev) return 'superseded';
   // Text the owner edited is never replaced except by an explicit "Rewrite" (manual=2).
   if (cur && cur.edited && cur.title && job.manual !== 2) return 'superseded';
+  data.title = fitTitle(data.title, TITLE_MAX[key] || 80);
   data.warnings = item.kind === 'bundle' ? [] : listingWarnings(item);
-  if (item.kind === 'bundle' && !item.ai_val) data.warnings.push('Lot price is not researched yet.');
   map[key] = { ...data, platform: MARKETS[key] ? MARKETS[key].name : data.platform, key, rev: job.edit_rev, at: Date.now(), price: cur && cur.price != null ? cur.price : undefined };
   // Also keep the classic single "listing" column (the main marketplace) so an older app version still works.
   const mainKey = item.chosen_platform || key;
@@ -437,7 +435,7 @@ async function submitQueued(env, origin, s, budget) {
         const price = (existing && existing.price) || (key === (item.chosen_platform || (val && val.recommended)) ? item.ask_price : null) || (opt && opt.list_price) || (val && val.list_price) || (id && id.prelim_high) || null;
         if (!job.platform) await env.DB.prepare(`UPDATE jobs SET platform=? WHERE id=?`).bind(key, job.id).run();
         job.platform = key;
-        req = buildListingRequest(env, item, s, MARKETS[key] ? MARKETS[key].name : key, price, members);
+        req = buildListingRequest(env, item, s, MARKETS[key] ? MARKETS[key].name : key, price, members, members ? [] : await photoUrls(env, item.id, origin).catch(() => []));
       }
     } catch (e) {
       await env.DB.prepare(`UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=?`).bind('Could not build request: ' + e.message, now, job.id).run();

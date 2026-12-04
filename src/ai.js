@@ -261,12 +261,27 @@ export function buildResearchRequest(env, item, s, members = null) {
   };
 }
 
-export function buildListingRequest(env, item, s, platform, price, members = null) {
+// Title limits: eBay allows 80 characters. Facebook Marketplace allows about 100, but the feed
+// cuts titles off around 65, so the important words go first.
+export const TITLE_MAX = { ebay: 80, facebook: 100 };
+
+export function buildListingRequest(env, item, s, platform, price, members = null, photoUrls = []) {
   const val = item.ai_val ? JSON.parse(item.ai_val) : null;
+  const id = item.ai_id ? JSON.parse(item.ai_id) : null;
   const local = /facebook|craigslist|offerup/i.test(platform);
+  const ebay = /ebay/i.test(platform);
+  const max = ebay ? 80 : local ? 100 : 80;
+  const estimate = price || (id && (id.prelim_low != null || id.prelim_high != null) ? { low: id.prelim_low, high: id.prelim_high } : null);
   const context = Array.isArray(members)
-    ? { lot_name: item.user_title, owner_notes: item.user_notes, items_in_lot: members.map(memberContext), valuation: val && { explanation: val.explanation }, asking_price: price }
-    : { ...itemContext(item), valuation: val && { explanation: val.explanation, caveats: val.caveats }, asking_price: price };
+    ? { lot_name: item.user_title, owner_notes: item.user_notes, items_in_lot: members.map(memberContext), valuation: val && { explanation: val.explanation }, rough_estimate: estimate }
+    : { ...itemContext(item), valuation: val && { explanation: val.explanation, caveats: val.caveats }, rough_estimate: estimate };
+  const where = ebay
+    ? `eBay. TITLE (hard limit ${max} characters, use as much of it as is useful): the words buyers actually type, most important first: brand, product/character/franchise name, model or model number, edition/year, size/color/material, key feature, then condition words like "New Sealed" or "Vintage" when true. No filler words ("L@@K", "wow", "rare" unless truly rare, "great"), no punctuation clutter, no ALL CAPS sentences. DESCRIPTION: a one-line summary, then short sections with plain line breaks (no HTML, no markdown symbols like ** or #): what it is, details/specs (only confirmed ones), condition and flaws, what's included. ${s.freeShipping ? 'Free shipping is offered.' : 'Buyer pays shipping (calculated at checkout).'}`
+    : local
+      ? `Facebook Marketplace, LOCAL PICKUP ONLY in ${s.city || 'the area'}; never offer shipping. TITLE (hard limit ${max} characters, but put the key words in the first 60 because the feed cuts the rest): what it is in the words people search, brand and model, one key detail. DESCRIPTION: friendly and short, plain line breaks, no hype, no markdown: what it is, condition and flaws, what's included, size if useful, and "Pickup in ${s.city || 'the area'}". Include a final line of a few natural search phrases people would type (e.g. "vintage coloring book, 1970s comics") written as a normal sentence, not hashtags.`
+      : `${platform}. Title max ${max} characters: brand, size, material, key details. Description concise, plain text.`;
+  const content = [{ type: 'input_text', text: `Listing details: ${JSON.stringify(context)}${photoUrls.length ? '\nThe owner\'s photos of the item are attached: use them only for what is clearly visible.' : ''}` }];
+  photoUrls.slice(0, 4).forEach((url) => content.push({ type: 'input_image', image_url: url, detail: 'low' }));
   return {
     model: env.MODEL_WRITER,
     background: true,
@@ -274,12 +289,23 @@ export function buildListingRequest(env, item, s, platform, price, members = nul
     reasoning: { effort: 'low' },
     max_output_tokens: 3000,
     input: [
-      { role: 'developer', content: `You write ready-to-paste marketplace listings for a private seller decluttering at home.\nTarget platform: ${platform}.\n${local ? `- LOCAL PICKUP ONLY in ${s.city || 'the area'}; never offer shipping. Friendly, straightforward local-selling language, short paragraphs, no hype.` : ''}\n- eBay: accurate, searchable title (brand, model, model number, key specs; max 80 characters); clear item specifics in the description. ${s.freeShipping ? 'Free shipping is offered.' : 'Buyer pays shipping (calculated at checkout).'}
-- Vinted / Mercari / Poshmark: buyer pays shipping via the platform label.\n- Vinted / Poshmark / Mercari: brand, size, material, measurements if known; concise.\n${Array.isArray(members) ? '- This is a LOT: the title says "Lot of N ..." and the description lists each item with its condition.\n' : ''}Include condition, confirmed specifications only, included accessories, and known defects or missing parts. Owner-confirmed facts (owner_condition, works, notes) override the AI identification. If owner_condition is "New — factory sealed": say new, factory sealed, unopened; never write untested, as-is, or anything about checking or missing contents. Otherwise, for items that can work or fail: if works is "unknown", state "Untested / sold as-is"; if works is "no", state "Not working / for parts or repair". Never claim it works unless works is "yes". For items that can't work or fail (clothing, books, decor…), say nothing about testing. If identification is uncertain, avoid specific model claims.\nDo not invent details. Keep the description concise. Do not put the price in the description unless natural for the platform. keywords: 5-10 search keywords. category: that marketplace's category if identifiable, else null.` },
-      { role: 'user', content: `Listing details: ${JSON.stringify(context)}` }
+      { role: 'developer', content: `You write ready-to-paste marketplace listings for a private seller decluttering at home. The goal is to be found: in the marketplace's own search, in Google, and by people asking AI assistants to find an item. That means precise, natural, keyword-rich wording a real buyer would search for (brand, exact names, model numbers, edition, era, character, maker), not marketing fluff and not keyword stuffing.
+Target platform: ${where}
+${Array.isArray(members) ? '- This is a LOT: the title says "Lot of N ..." and the description lists each item with its condition.\n' : ''}Include condition, confirmed specifications only, included accessories, and known defects or missing parts. Owner-confirmed facts (owner_condition, works, owner notes, corrected name) override the AI identification. If owner_condition is "New — factory sealed": say new, factory sealed, unopened; never write untested, as-is, or anything about checking or missing contents. Otherwise, for items that can work or fail: if works is "unknown", state "Untested / sold as-is"; if works is "no", state "Not working / for parts or repair". Never claim it works unless works is "yes". For items that can't work or fail (clothing, books, decor…), say nothing about testing. If identification is uncertain, avoid specific model claims.
+Do not invent details. Do not put a price in the title or description. The title MUST be ${max} characters or fewer, counting spaces. keywords: 5-10 search keywords. category: that marketplace's category if identifiable, else null.` },
+      { role: 'user', content }
     ],
     text: { format: { type: 'json_schema', name: 'listing', strict: true, schema: LISTING_SCHEMA } }
   };
+}
+
+// Cut a title that is still too long at a word boundary (never mid-word).
+export function fitTitle(title, max) {
+  let t = String(title || '').replace(/\s+/g, ' ').trim();
+  if (t.length <= max) return t;
+  t = t.slice(0, max + 1);
+  const cut = t.lastIndexOf(' ');
+  return (cut > max * 0.6 ? t.slice(0, cut) : t.slice(0, max)).replace(/[\s,\-–|/]+$/, '');
 }
 
 // Extract the JSON text from a completed Responses API object.
